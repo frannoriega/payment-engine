@@ -2,6 +2,7 @@ use crate::{
     transaction::{Tx, TxType}, types::{Dispute, DisputeType, Entry, EntryType},
 };
 
+#[derive(Clone, Debug)]
 pub enum Event {
     Entry(Entry),
     Dispute(Dispute),

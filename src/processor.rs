@@ -1,7 +1,6 @@
-use std::sync::Arc;
+use std::collections::{HashMap, hash_map::Entry as Slot};
 
 use anyhow::anyhow;
-use dashmap::{DashMap, mapref::entry::Entry as Slot};
 
 use crate::{
     account::Account,
@@ -25,10 +24,14 @@ struct EntryState {
     disputed: DisputedState,
 }
 
+/// Applies events to accounts, one at a time and in order.
+///
+/// Not shared between threads: to process in parallel, give each worker its
+/// own processor and a disjoint set of clients (see [`crate::engine`]).
 #[derive(Default)]
 pub struct EventProcessor {
-    accounts: Arc<DashMap<ClientId, Account>>,
-    entries: Arc<DashMap<TxId, EntryState>>,
+    accounts: HashMap<ClientId, Account>,
+    entries: HashMap<TxId, EntryState>,
 }
 
 impl EventProcessor {
@@ -36,14 +39,15 @@ impl EventProcessor {
         Default::default()
     }
 
-    pub fn process(&self, event: Event) -> Result<(), anyhow::Error> {
+    /// Snapshot of every account this processor has seen.
+    pub fn accounts(&self) -> Vec<Account> {
+        self.accounts.values().copied().collect()
+    }
+
+    pub fn process(&mut self, event: Event) -> Result<(), anyhow::Error> {
         match event {
             Event::Entry(entry) => {
                 let id = entry.id;
-                // Lock order is always `entries` then `accounts` (disputes do
-                // the same), so two events can't deadlock each other. Holding
-                // the vacant slot also reserves the id: a concurrent event with
-                // the same id can't get in between this check and the insert.
                 let slot = match self.entries.entry(id) {
                     Slot::Occupied(_) => {
                         return Err(anyhow!("Transaction already exists with id {}", id));
@@ -51,7 +55,7 @@ impl EventProcessor {
                     Slot::Vacant(slot) => slot,
                 };
                 let client = entry.client;
-                let mut account = self
+                let account = self
                     .accounts
                     .entry(client)
                     .or_insert_with(|| Account::empty(client));
@@ -83,7 +87,7 @@ impl EventProcessor {
             Event::Dispute(dispute) => {
                 let id = dispute.id;
                 let client = dispute.client;
-                let mut entry_state = self
+                let entry_state = self
                     .entries
                     .get_mut(&id)
                     .ok_or_else(|| anyhow!("Entry {} does not exist", id))?;
@@ -98,9 +102,7 @@ impl EventProcessor {
                 if entry_state.disputed == DisputedState::Rejected {
                     return Err(anyhow!("Transaction {} was rejected and cannot be disputed", id));
                 }
-                // `entries` is locked above, `accounts` second: same order as
-                // the entry path.
-                let mut account = self
+                let account = self
                     .accounts
                     .entry(client)
                     .or_insert_with(|| Account::empty(client));
@@ -238,7 +240,7 @@ mod tests {
     }
 
     /// Feeds events that are all expected to be accepted.
-    fn accept_all(p: &EventProcessor, events: impl IntoIterator<Item = Event>) {
+    fn accept_all(p: &mut EventProcessor, events: impl IntoIterator<Item = Event>) {
         for (i, e) in events.into_iter().enumerate() {
             if let Err(err) = p.process(e) {
                 panic!("setup event #{i} was rejected: {err:#}");
@@ -246,7 +248,7 @@ mod tests {
         }
     }
 
-    fn rejects(p: &EventProcessor, e: Event) {
+    fn rejects(p: &mut EventProcessor, e: Event) {
         assert!(p.process(e).is_err(), "event was accepted but should be rejected");
     }
 
@@ -256,27 +258,27 @@ mod tests {
 
     #[test]
     fn repeated_deposit_id_for_same_client_is_rejected() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10")]);
-        rejects(&p, dep(1, 1, "5"));
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10")]);
+        rejects(&mut p, dep(1, 1, "5"));
         assert_eq!(balance(&p, 1), bal("10", "0", false));
     }
 
     #[test]
     fn repeated_id_from_another_client_is_rejected() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10")]);
-        rejects(&p, dep(2, 1, "5"));
-        rejects(&p, wd(2, 1, "1"));
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10")]);
+        rejects(&mut p, dep(2, 1, "5"));
+        rejects(&mut p, wd(2, 1, "1"));
         assert_eq!(balance(&p, 1), bal("10", "0", false));
         assert_eq!(balance(&p, 2), Balance::default());
     }
 
     #[test]
     fn withdrawal_reusing_a_deposit_id_is_rejected() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10")]);
-        rejects(&p, wd(1, 1, "3"));
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10")]);
+        rejects(&mut p, wd(1, 1, "3"));
         assert_eq!(balance(&p, 1), bal("10", "0", false));
     }
 
@@ -284,8 +286,8 @@ mod tests {
     fn dispute_carries_the_id_of_an_existing_tx_and_is_not_a_duplicate() {
         // Dispute/resolve/chargeback point *at* an existing id; they must not be
         // mistaken for a repeated id.
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10"), dispute(1, 1)]);
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10"), dispute(1, 1)]);
         assert_eq!(balance(&p, 1), bal("0", "10", false));
     }
 
@@ -293,12 +295,12 @@ mod tests {
     fn rejected_withdrawal_consumes_its_id() {
         // A withdrawal refused for insufficient funds still uses up its id, and
         // can't be disputed since it never moved any money.
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "5")]);
-        rejects(&p, wd(1, 2, "10"));
-        rejects(&p, dispute(1, 2));
-        rejects(&p, dep(1, 2, "1"));
-        rejects(&p, dep(2, 2, "1"));
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "5")]);
+        rejects(&mut p, wd(1, 2, "10"));
+        rejects(&mut p, dispute(1, 2));
+        rejects(&mut p, dep(1, 2, "1"));
+        rejects(&mut p, dep(2, 2, "1"));
         assert_eq!(balance(&p, 1), bal("5", "0", false));
         assert_eq!(balance(&p, 2), Balance::default());
     }
@@ -309,9 +311,9 @@ mod tests {
 
     #[test]
     fn disputing_an_already_disputed_tx_is_rejected() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10"), dispute(1, 1)]);
-        rejects(&p, dispute(1, 1));
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10"), dispute(1, 1)]);
+        rejects(&mut p, dispute(1, 1));
         // Held once, not twice.
         assert_eq!(balance(&p, 1), bal("0", "10", false));
     }
@@ -322,23 +324,23 @@ mod tests {
 
     #[test]
     fn any_claim_on_a_resolved_tx_is_rejected() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10"), dispute(1, 1), resolve(1, 1)]);
-        rejects(&p, resolve(1, 1));
-        rejects(&p, chargeback(1, 1));
-        rejects(&p, dispute(1, 1));
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10"), dispute(1, 1), resolve(1, 1)]);
+        rejects(&mut p, resolve(1, 1));
+        rejects(&mut p, chargeback(1, 1));
+        rejects(&mut p, dispute(1, 1));
         assert_eq!(balance(&p, 1), bal("10", "0", false));
     }
 
     #[test]
     fn any_claim_on_a_charged_back_tx_is_rejected() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10"), dep(1, 2, "5"), dispute(1, 1), chargeback(1, 1)]);
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10"), dep(1, 2, "5"), dispute(1, 1), chargeback(1, 1)]);
         let after = bal("5", "0", true);
         assert_eq!(balance(&p, 1), after);
-        rejects(&p, dispute(1, 1));
-        rejects(&p, resolve(1, 1));
-        rejects(&p, chargeback(1, 1));
+        rejects(&mut p, dispute(1, 1));
+        rejects(&mut p, resolve(1, 1));
+        rejects(&mut p, chargeback(1, 1));
         assert_eq!(balance(&p, 1), after);
     }
 
@@ -348,18 +350,18 @@ mod tests {
 
     #[test]
     fn locked_account_rejects_new_entries() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10"), dep(1, 2, "5"), dispute(1, 1), chargeback(1, 1)]);
-        rejects(&p, dep(1, 3, "100"));
-        rejects(&p, wd(1, 4, "1"));
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10"), dep(1, 2, "5"), dispute(1, 1), chargeback(1, 1)]);
+        rejects(&mut p, dep(1, 3, "100"));
+        rejects(&mut p, wd(1, 4, "1"));
         assert_eq!(balance(&p, 1), bal("5", "0", true));
     }
 
     #[test]
     fn locked_account_rejects_new_disputes() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10"), dep(1, 2, "5"), dispute(1, 1), chargeback(1, 1)]);
-        rejects(&p, dispute(1, 2));
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10"), dep(1, 2, "5"), dispute(1, 1), chargeback(1, 1)]);
+        rejects(&mut p, dispute(1, 2));
         assert_eq!(balance(&p, 1), bal("5", "0", true));
     }
 
@@ -367,32 +369,32 @@ mod tests {
     fn funds_still_held_when_account_locks_cannot_be_released() {
         // Current behaviour: tx 2 is mid-dispute when tx 1's chargeback locks the
         // account, so its 5 stay in `held` for good. Worth a product decision.
-        let p = EventProcessor::new();
-        accept_all(&p, [
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [
             dep(1, 1, "10"),
             dep(1, 2, "5"),
             dispute(1, 1),
             dispute(1, 2),
             chargeback(1, 1),
         ]);
-        rejects(&p, resolve(1, 2));
-        rejects(&p, chargeback(1, 2));
+        rejects(&mut p, resolve(1, 2));
+        rejects(&mut p, chargeback(1, 2));
         assert_eq!(balance(&p, 1), bal("0", "5", true));
     }
 
     #[test]
     fn id_rejected_on_a_locked_account_stays_free_for_others() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10"), dispute(1, 1), chargeback(1, 1)]);
-        rejects(&p, dep(1, 99, "1"));
-        accept_all(&p, [dep(2, 99, "1")]);
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10"), dispute(1, 1), chargeback(1, 1)]);
+        rejects(&mut p, dep(1, 99, "1"));
+        accept_all(&mut p, [dep(2, 99, "1")]);
         assert_eq!(balance(&p, 2), bal("1", "0", false));
     }
 
     #[test]
     fn locking_one_account_does_not_affect_others() {
-        let p = EventProcessor::new();
-        accept_all(&p, [
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [
             dep(1, 1, "10"),
             dep(2, 2, "7"),
             dispute(1, 1),
@@ -409,23 +411,23 @@ mod tests {
 
     #[test]
     fn client_cannot_dispute_another_clients_tx() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10"), dep(2, 2, "4")]);
-        rejects(&p, dispute(2, 1));
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10"), dep(2, 2, "4")]);
+        rejects(&mut p, dispute(2, 1));
         assert_eq!(balance(&p, 1), bal("10", "0", false));
         assert_eq!(balance(&p, 2), bal("4", "0", false));
     }
 
     #[test]
     fn client_cannot_resolve_or_chargeback_another_clients_dispute() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10"), dispute(1, 1)]);
-        rejects(&p, resolve(2, 1));
-        rejects(&p, chargeback(2, 1));
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10"), dispute(1, 1)]);
+        rejects(&mut p, resolve(2, 1));
+        rejects(&mut p, chargeback(2, 1));
         assert_eq!(balance(&p, 1), bal("0", "10", false));
         assert_eq!(balance(&p, 2), Balance::default());
         // The rightful owner can still settle it.
-        accept_all(&p, [resolve(1, 1)]);
+        accept_all(&mut p, [resolve(1, 1)]);
         assert_eq!(balance(&p, 1), bal("10", "0", false));
     }
 
@@ -435,32 +437,32 @@ mod tests {
 
     #[test]
     fn withdrawal_over_available_is_rejected() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10")]);
-        rejects(&p, wd(1, 2, "10.0001"));
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10")]);
+        rejects(&mut p, wd(1, 2, "10.0001"));
         assert_eq!(balance(&p, 1), bal("10", "0", false));
     }
 
     #[test]
     fn withdrawal_of_exactly_available_is_accepted() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10"), wd(1, 2, "10")]);
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10"), wd(1, 2, "10")]);
         assert_eq!(balance(&p, 1), bal("0", "0", false));
     }
 
     #[test]
     fn withdrawal_from_unknown_client_is_rejected() {
-        let p = EventProcessor::new();
-        rejects(&p, wd(1, 1, "1"));
+        let mut p = EventProcessor::new();
+        rejects(&mut p, wd(1, 1, "1"));
         assert_eq!(balance(&p, 1), Balance::default());
     }
 
     #[test]
     fn held_funds_cannot_be_withdrawn() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10"), dep(1, 2, "3"), dispute(1, 1)]);
-        rejects(&p, wd(1, 3, "4"));
-        accept_all(&p, [wd(1, 4, "3")]);
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10"), dep(1, 2, "3"), dispute(1, 1)]);
+        rejects(&mut p, wd(1, 3, "4"));
+        accept_all(&mut p, [wd(1, 4, "3")]);
         assert_eq!(balance(&p, 1), bal("0", "10", false));
     }
 
@@ -470,31 +472,31 @@ mod tests {
 
     #[test]
     fn claims_on_unknown_tx_are_rejected() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10")]);
-        rejects(&p, dispute(1, 42));
-        rejects(&p, resolve(1, 42));
-        rejects(&p, chargeback(1, 42));
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10")]);
+        rejects(&mut p, dispute(1, 42));
+        rejects(&mut p, resolve(1, 42));
+        rejects(&mut p, chargeback(1, 42));
         assert_eq!(balance(&p, 1), bal("10", "0", false));
     }
 
     #[test]
     fn resolve_or_chargeback_without_dispute_is_rejected() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10")]);
-        rejects(&p, resolve(1, 1));
-        rejects(&p, chargeback(1, 1));
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10")]);
+        rejects(&mut p, resolve(1, 1));
+        rejects(&mut p, chargeback(1, 1));
         assert_eq!(balance(&p, 1), bal("10", "0", false));
     }
 
     #[test]
     fn dispute_can_push_available_negative() {
         // Journal: if the funds were already spent, available goes negative.
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10"), wd(1, 2, "8"), dispute(1, 1)]);
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10"), wd(1, 2, "8"), dispute(1, 1)]);
         assert_eq!(balance(&p, 1), bal("-8", "10", false));
         // And a chargeback leaves the client in debt.
-        accept_all(&p, [chargeback(1, 1)]);
+        accept_all(&mut p, [chargeback(1, 1)]);
         assert_eq!(balance(&p, 1), bal("-8", "0", true));
     }
 
@@ -503,34 +505,34 @@ mod tests {
         // Current behaviour: same arithmetic as a deposit (available -= amount,
         // held += amount). Arguably a disputed withdrawal should *credit* the
         // client instead. This test pins today's behaviour; revisit if that changes.
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10"), wd(1, 2, "4"), dispute(1, 2)]);
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10"), wd(1, 2, "4"), dispute(1, 2)]);
         assert_eq!(balance(&p, 1), bal("2", "4", false));
     }
 
     #[test]
     fn resolve_restores_the_pre_dispute_balance() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "10"), dep(1, 2, "2.5")]);
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "10"), dep(1, 2, "2.5")]);
         let before = balance(&p, 1);
-        accept_all(&p, [dispute(1, 1), resolve(1, 1)]);
+        accept_all(&mut p, [dispute(1, 1), resolve(1, 1)]);
         assert_eq!(balance(&p, 1), before);
     }
 
     #[test]
     fn four_decimal_precision_is_exact() {
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "0.1"), dep(1, 2, "0.2"), dep(1, 3, "0.0001")]);
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "0.1"), dep(1, 2, "0.2"), dep(1, 3, "0.0001")]);
         assert_eq!(balance(&p, 1).available, d("0.3001"));
-        accept_all(&p, [wd(1, 4, "0.3001")]);
+        accept_all(&mut p, [wd(1, 4, "0.3001")]);
         assert_eq!(balance(&p, 1).available, Decimal::ZERO);
     }
 
     #[test]
     fn zero_amount_deposit_is_accepted() {
         // Current behaviour; pins it so a change is a deliberate one.
-        let p = EventProcessor::new();
-        accept_all(&p, [dep(1, 1, "0")]);
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, "0")]);
         assert_eq!(balance(&p, 1), Balance::default());
     }
 
@@ -696,7 +698,7 @@ mod tests {
     /// every balance agrees after every step.
     #[proptest(cases = 512)]
     fn processor_matches_reference_model(#[strategy(vec(any::<Op>(), 1..200))] ops: Vec<Op>) {
-        let p = EventProcessor::new();
+        let mut p = EventProcessor::new();
         let mut model = Model::default();
         for (step, op) in ops.iter().enumerate() {
             // `Event` isn't `Clone`: build it twice, both before the model mutates.
@@ -720,7 +722,7 @@ mod tests {
     /// - once locked, an account never changes again.
     #[proptest(cases = 512)]
     fn invariants_hold_for_any_stream(#[strategy(vec(any::<Op>(), 1..200))] ops: Vec<Op>) {
-        let p = EventProcessor::new();
+        let mut p = EventProcessor::new();
         // Accepted entries: tx -> (client, signed amount).
         let mut ledger: HashMap<TxId, (ClientId, Decimal)> = HashMap::new();
         let mut expected_total: BTreeMap<ClientId, Decimal> = BTreeMap::new();
@@ -778,7 +780,7 @@ mod tests {
         #[strategy(vec(amount(), 1..30))] amounts: Vec<Decimal>,
         #[strategy(0..#amounts.len())] pick: usize,
     ) {
-        let p = EventProcessor::new();
+        let mut p = EventProcessor::new();
         for (i, a) in amounts.iter().enumerate() {
             p.process(entry(1, i as TxId, *a, EntryType::Deposit)).unwrap();
         }
@@ -797,7 +799,7 @@ mod tests {
         #[strategy(vec(amount(), 1..30))] amounts: Vec<Decimal>,
         #[strategy(0..#amounts.len())] pick: usize,
     ) {
-        let p = EventProcessor::new();
+        let mut p = EventProcessor::new();
         for (i, a) in amounts.iter().enumerate() {
             p.process(entry(1, i as TxId, *a, EntryType::Deposit)).unwrap();
         }
@@ -811,46 +813,6 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------
-    // Concurrency
-    // ---------------------------------------------------------------------------
-
-    /// Several threads hammer the same ids and accounts, mixing deposits with
-    /// disputes/resolves so both lock paths (`entries` then `accounts`) run
-    /// at once. Each id must be accepted exactly once, money must be conserved,
-    /// and the test must finish (a lock-order deadlock would hang it).
-    #[test]
-    fn concurrent_processing_accepts_each_id_once_without_deadlock() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        const THREADS: u32 = 8;
-        const IDS: u32 = 2_000;
-        const CLIENTS: u32 = 4;
-        let p = EventProcessor::new();
-        let accepted = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for t in 0..THREADS {
-                let (p, accepted) = (&p, &accepted);
-                s.spawn(move || {
-                    for i in 0..IDS {
-                        // Each thread walks the ids from a different offset.
-                        let id = (i + t * IDS / THREADS) % IDS;
-                        let client = (id % CLIENTS) as ClientId;
-                        if p.process(dep(client, id, "1")).is_ok() {
-                            accepted.fetch_add(1, Ordering::Relaxed);
-                        }
-                        let prev = id.wrapping_sub(CLIENTS) % IDS;
-                        let _ = p.process(dispute(client, prev));
-                        let _ = p.process(resolve(client, prev));
-                    }
-                });
-            }
-        });
-        assert_eq!(accepted.load(Ordering::Relaxed), IDS as usize);
-        let total: Decimal = (0..CLIENTS).map(|c| balance(&p, c as ClientId).total()).sum();
-        assert_eq!(total, Decimal::from(IDS));
-    }
-
-    // ---------------------------------------------------------------------------
     // Sample file, end to end
     // ---------------------------------------------------------------------------
 
@@ -861,7 +823,7 @@ mod tests {
     async fn sample_csv_produces_expected_balances() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
         let mut source = CsvSource::from_path(dir.join("transactions.csv")).await.unwrap();
-        let p = EventProcessor::new();
+        let mut p = EventProcessor::new();
         let mut rows = 0;
         while let Some(tx) = source.next().await {
             rows += 1;
@@ -881,9 +843,9 @@ mod tests {
             seen.insert(client);
         }
         // Any account not listed must be empty (e.g. only rejected activity).
-        for r in p.accounts.iter() {
-            if !seen.contains(r.key()) {
-                assert_eq!(balance(&p, *r.key()), Balance::default(), "unexpected client {}", r.key());
+        for &client in p.accounts.keys() {
+            if !seen.contains(&client) {
+                assert_eq!(balance(&p, client), Balance::default(), "unexpected client {client}");
             }
         }
     }
