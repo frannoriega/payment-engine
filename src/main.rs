@@ -5,11 +5,6 @@ mod source;
 mod transaction;
 mod types;
 
-// `u16` per requirements
-pub type ClientId = u16;
-// `u32` per requirements;
-pub type TxId = u32;
-
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};

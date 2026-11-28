@@ -1,11 +1,11 @@
 use rust_decimal::Decimal;
 
-use crate::{ClientId, TxId};
+use crate::types::{ClientId, TxId};
 
 /// The different type of transactions that can occur
 pub enum TxType {
     Deposit { amount: Decimal },
-    Withdraw { amount: Decimal },
+    Withdrawal { amount: Decimal },
     Dispute,
     Resolve,
     Chargeback
@@ -45,7 +45,7 @@ impl Tx {
     pub fn amount(&self) -> Option<Decimal> {
         match self.tx_type {
             TxType::Deposit { amount } => Some(amount),
-            TxType::Withdraw { amount } => Some(amount),
+            TxType::Withdrawal { amount } => Some(amount),
             _ => None
         }
     }

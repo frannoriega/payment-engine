@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7c9b9fe9ed5001b62770d5daed82f2000db5a3eb721025f13f332e2d1cf2cf40 # shrinks to input = _ChargebackRemovesExactlyTheDisputedAmountArgs { amounts: [0.0000], pick: 0 }
+cc 55048bb8258e37883f81cddb9c6b5f7cfa3eeb657305ddb1cf92250251f7bb36 # shrinks to input = _ProcessorMatchesReferenceModelArgs { ops: [Deposit { client: 0, tx: 0, amount: 0.0001 }] }
+cc bbc1b6d3aa680afdee55854b297ec14adc3bd90b150a2730a69e3aaa8bdf2c7d # shrinks to input = _DisputeThenResolveIsIdentityArgs { amounts: [0.0000], pick: 0 }
+cc da65bba8ec09ab70d2e0da994a37f2d47225cf97767cc99bb9cd78e0dc983d51 # shrinks to input = _InvariantsHoldForAnyStreamArgs { ops: [Withdrawal { client: 0, tx: 0, amount: 0.0001 }] }

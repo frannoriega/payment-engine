@@ -89,7 +89,7 @@ impl<R: AsyncRead + Unpin + Send> CsvSource<R> {
         let client = client.parse().with_context(|| format!("invalid client `{client}`"))?;
         let tx_type = match field(self.columns.tx_type, "type")? {
             "deposit" => TxType::Deposit { amount: amount()? },
-            "withdrawal" => TxType::Withdraw { amount: amount()? },
+            "withdrawal" => TxType::Withdrawal { amount: amount()? },
             "dispute" => TxType::Dispute,
             "resolve" => TxType::Resolve,
             "chargeback" => TxType::Chargeback,
@@ -136,7 +136,7 @@ mod tests {
         let txs: Vec<Tx> = collect(input).await.into_iter().map(Result::unwrap).collect();
         assert_eq!(txs.len(), 5);
         assert_eq!(txs[0].amount(), Some("1.5".parse().unwrap()));
-        assert!(matches!(txs[1].tx_type(), TxType::Withdraw { .. }));
+        assert!(matches!(txs[1].tx_type(), TxType::Withdrawal { .. }));
         assert!(matches!(txs[3].tx_type(), TxType::Resolve));
         assert_eq!(txs[4].id(), 1);
         assert_eq!(txs[4].client(), 1);

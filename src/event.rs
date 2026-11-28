@@ -16,11 +16,11 @@ impl Event {
                 amount: *amount,
                 entry_type: EntryType::Deposit,
             }),
-            TxType::Withdraw { amount } => Event::Entry(Entry {
+            TxType::Withdrawal { amount } => Event::Entry(Entry {
                 id: tx.id(),
                 client: tx.client(),
                 amount: *amount,
-                entry_type: EntryType::Withdraw,
+                entry_type: EntryType::Withdrawal,
             }),
             TxType::Dispute => Event::Dispute(Dispute {
                 id: tx.id(),
