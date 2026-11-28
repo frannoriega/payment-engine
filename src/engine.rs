@@ -23,11 +23,27 @@
 //! For the same reason, a dispute/resolve/chargeback sent by a client other
 //! than the id's owner is rejected by the router: the claimant's shard doesn't
 //! hold the entry, so it could only answer "does not exist".
+//!
+//! Events reach workers in batches: the router collects each shard's events
+//! in a buffer and sends the whole `Vec` once it holds a full batch
+//! (or at [`ShardedEngine::finish`]), so channel overhead is paid per batch,
+//! not per event. A batch keeps its events in input order, and so does the
+//! channel, so per-client order is unchanged.
+//!
+//! A partial batch must not wait forever on a slow live source, so
+//! [`ShardedEngine::run`] also sends partial batches once the oldest unsent
+//! event has waited [`EngineConfig::flush_after`]. The timer is only set up
+//! while the source has nothing ready, so a busy source never pays for it.
 
-use std::collections::{HashMap, hash_map::Entry as Slot};
+use std::{
+    collections::{HashMap, hash_map::Entry as Slot},
+    pin::{Pin, pin},
+    task::Poll,
+    time::Duration,
+};
 
 use anyhow::{anyhow, bail};
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 
 use crate::{
     event::Event,
@@ -36,39 +52,107 @@ use crate::{
     types::{ClientId, TxId},
 };
 
-/// Events queued per worker before the router waits for that worker to
+#[derive(Clone, Copy, Debug)]
+pub struct EngineConfig {
+    /// Worker threads (at least one); clients are sharded across them.
+    pub workers: usize,
+    /// Events per batch sent to a worker (at least one).
+    pub batch_size: usize,
+    /// Longest an event may wait in a partial batch while the source is idle.
+    pub flush_after: Duration,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        EngineConfig {
+            workers: crate::threads::default_split().0,
+            batch_size: 1024,
+            flush_after: Duration::from_millis(10),
+        }
+    }
+}
+
+/// Batches queued per worker before the router waits for that worker to
 /// catch up (backpressure, so a fast source can't fill memory).
-const CHANNEL_CAPACITY: usize = 1024;
+const CHANNEL_CAPACITY: usize = 16;
+
+struct Shard {
+    queue: mpsc::Sender<Vec<Event>>,
+    /// Events routed to this shard but not yet sent.
+    pending: Vec<Event>,
+}
+
+impl Shard {
+    async fn flush(&mut self, batch_size: usize) -> anyhow::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::replace(&mut self.pending, Vec::with_capacity(batch_size));
+        self.queue
+            .send(batch)
+            .await
+            .map_err(|_| anyhow!("worker stopped unexpectedly"))
+    }
+}
 
 pub struct ShardedEngine {
-    shards: Vec<mpsc::Sender<Event>>,
+    shards: Vec<Shard>,
+    batch_size: usize,
+    flush_after: Duration,
+    /// When the oldest event still sitting in a partial batch arrived.
+    /// Cleared only when every batch is flushed, so after a full batch
+    /// goes out it may be older than the oldest event left. That can only
+    /// make a timed flush come early, never late.
+    oldest_pending: Option<Instant>,
     workers: Vec<JoinHandle<EventProcessor>>,
     /// Which client first used each entry id (see module docs).
     owners: HashMap<TxId, ClientId>,
+    /// Events processed by all workers; lets tests see batches arrive.
+    #[cfg(test)]
+    processed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ShardedEngine {
-    /// Spawns `workers` worker threads (at least one). Must be called within
-    /// a Tokio runtime.
-    pub fn new(workers: usize) -> Self {
-        let (shards, workers) = (0..workers.max(1))
+    /// Spawns the worker threads. Must be called within a Tokio runtime.
+    pub fn new(config: EngineConfig) -> Self {
+        let batch_size = config.batch_size.max(1);
+        #[cfg(test)]
+        let processed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (shards, workers) = (0..config.workers.max(1))
             .map(|_| {
-                let (queue, mut rx) = mpsc::channel::<Event>(CHANNEL_CAPACITY);
+                let (queue, mut rx) = mpsc::channel::<Vec<Event>>(CHANNEL_CAPACITY);
+                #[cfg(test)]
+                let processed = processed.clone();
                 // Processing is synchronous, CPU-bound work: run it on a
                 // blocking thread, not on the async executor.
                 let worker = tokio::task::spawn_blocking(move || {
                     let mut processor = EventProcessor::new();
-                    while let Some(event) = rx.blocking_recv() {
-                        if let Err(e) = processor.process(event) {
-                            eprintln!("skipping transaction: {e:#}");
+                    while let Some(batch) = rx.blocking_recv() {
+                        #[cfg(test)]
+                        let count = batch.len();
+                        for event in batch {
+                            if let Err(e) = processor.process(event) {
+                                eprintln!("skipping transaction: {e:#}");
+                            }
                         }
+                        #[cfg(test)]
+                        processed.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
                     }
                     processor
                 });
-                (queue, worker)
+                (Shard { queue, pending: Vec::with_capacity(batch_size) }, worker)
             })
             .unzip();
-        ShardedEngine { shards, workers, owners: HashMap::new() }
+        ShardedEngine {
+            shards,
+            batch_size,
+            flush_after: config.flush_after,
+            oldest_pending: None,
+            workers,
+            owners: HashMap::new(),
+            #[cfg(test)]
+            processed,
+        }
     }
 
     /// Feeds every transaction from `source` to the workers. A bad record or
@@ -76,31 +160,46 @@ impl ShardedEngine {
     /// (stdout is reserved for the accounts output). Fails only if a worker
     /// stops.
     pub async fn run(&mut self, mut source: impl TxSource) -> anyhow::Result<()> {
-        while let Some(tx) = source.next().await {
+        loop {
+            let Some(tx) = self.next_or_flush(pin!(source.next())).await? else {
+                return Ok(());
+            };
             let routed = tx.map(Event::from).and_then(|event| Ok((self.route(&event)?, event)));
             match routed {
-                Ok((shard, event)) => self.send(shard, event).await?,
+                Ok((shard, event)) => self.push(shard, event).await?,
                 Err(e) => eprintln!("skipping transaction: {e:#}"),
             }
         }
-        Ok(())
     }
 
-    /// Routes `event` to its client's worker. Fails if the id was already
-    /// used by another client, or if the worker stopped. The worker reports
-    /// its own rejections. Only tests need it; [`Self::run`] routes and sends
-    /// separately so it can tell a rejection from a stopped worker.
+    /// Waits for `next`, sending the partial batches whenever the oldest
+    /// unsent event has waited `flush_after` in the meantime. `next` is
+    /// polled to completion, never dropped, so it needn't be cancel-safe.
+    async fn next_or_flush<T>(&mut self, mut next: Pin<&mut impl Future<Output = T>>) -> anyhow::Result<T> {
+        // Fast path: the source already has the next transaction, so no
+        // timer is created.
+        if let Poll::Ready(value) = std::future::poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await {
+            return Ok(value);
+        }
+        while let Some(since) = self.oldest_pending {
+            tokio::select! {
+                biased;
+                value = next.as_mut() => return Ok(value),
+                _ = tokio::time::sleep_until(since + self.flush_after) => self.flush_all().await?,
+            }
+        }
+        Ok(next.await)
+    }
+
+    /// Routes `event` to its client's worker, sending that worker's batch if
+    /// it's full. Fails if the id was already used by another client, or if
+    /// the worker stopped. The worker reports its own rejections. Only tests
+    /// need it; [`Self::run`] routes and pushes separately so it can tell a
+    /// rejection from a stopped worker.
     #[cfg(test)]
     pub async fn dispatch(&mut self, event: Event) -> anyhow::Result<()> {
         let shard = self.route(&event)?;
-        self.send(shard, event).await
-    }
-
-    async fn send(&mut self, shard: usize, event: Event) -> anyhow::Result<()> {
-        self.shards[shard]
-            .send(event)
-            .await
-            .map_err(|_| anyhow!("worker stopped unexpectedly"))
+        self.push(shard, event).await
     }
 
     /// Picks the shard for `event`, applying the cross-client id rule.
@@ -135,10 +234,31 @@ impl ShardedEngine {
         Ok(client as usize % self.shards.len())
     }
 
-    /// Closes the queues, waits for every worker to drain its queue, and
-    /// returns their processors. Clients are split across them, so no client
-    /// appears in more than one.
-    pub async fn finish(self) -> anyhow::Result<Vec<EventProcessor>> {
+    /// Adds `event` to its shard's batch, sending the batch once it's full.
+    async fn push(&mut self, shard: usize, event: Event) -> anyhow::Result<()> {
+        self.oldest_pending.get_or_insert_with(Instant::now);
+        let shard = &mut self.shards[shard];
+        shard.pending.push(event);
+        if shard.pending.len() >= self.batch_size {
+            shard.flush(self.batch_size).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends every partial batch.
+    async fn flush_all(&mut self) -> anyhow::Result<()> {
+        for shard in &mut self.shards {
+            shard.flush(self.batch_size).await?;
+        }
+        self.oldest_pending = None;
+        Ok(())
+    }
+
+    /// Sends the partial batches, closes the queues, waits for every worker to
+    /// drain its queue, and returns their processors. Clients are split across
+    /// them, so no client appears in more than one.
+    pub async fn finish(mut self) -> anyhow::Result<Vec<EventProcessor>> {
+        self.flush_all().await?;
         drop(self.shards);
         let mut processors = Vec::with_capacity(self.workers.len());
         for worker in self.workers {
@@ -158,9 +278,14 @@ mod tests {
 
     use super::*;
     use crate::{
-        source::CsvSource,
+        source::{CsvOptions, CsvSource},
+        transaction::{Tx, TxType},
         types::{Dispute, DisputeType, Entry, EntryType},
     };
+
+    fn config(workers: usize, batch_size: usize) -> EngineConfig {
+        EngineConfig { workers, batch_size, ..EngineConfig::default() }
+    }
 
     type Balances = BTreeMap<ClientId, (Decimal, Decimal, bool)>;
 
@@ -175,8 +300,8 @@ mod tests {
         out
     }
 
-    async fn run_sharded(events: Vec<Event>, workers: usize) -> Balances {
-        let mut engine = ShardedEngine::new(workers);
+    async fn run_sharded(events: Vec<Event>, workers: usize, batch_size: usize) -> Balances {
+        let mut engine = ShardedEngine::new(config(workers, batch_size));
         for e in events {
             let _ = engine.dispatch(e).await;
         }
@@ -217,21 +342,24 @@ mod tests {
         ]
     }
 
-    /// Sharding never changes the outcome: for any stream and worker count,
-    /// final balances equal those of a single sequential processor.
+    /// Sharding and batching never change the outcome: for any stream, worker
+    /// count and batch size, final balances equal those of a single
+    /// sequential processor. Batches are kept small so most streams span
+    /// many of them.
     #[proptest(cases = 256)]
     fn sharded_matches_sequential(
         #[strategy(vec(event(), 1..300))] events: Vec<Event>,
         #[strategy(1usize..6)] workers: usize,
+        #[strategy(1usize..20)] batch_size: usize,
     ) {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let sharded = rt.block_on(run_sharded(events.clone(), workers));
+        let sharded = rt.block_on(run_sharded(events.clone(), workers, batch_size));
         prop_assert_eq!(sharded, run_sequential(events));
     }
 
     #[tokio::test]
     async fn cross_client_id_reuse_is_rejected_by_the_router() {
-        let mut engine = ShardedEngine::new(4);
+        let mut engine = ShardedEngine::new(config(4, 1));
         let dep = |client, id| Event::Entry(Entry { id, client, amount: Decimal::ONE, entry_type: EntryType::Deposit });
         engine.dispatch(dep(1, 7)).await.unwrap();
         assert!(engine.dispatch(dep(2, 7)).await.is_err());
@@ -242,19 +370,66 @@ mod tests {
         assert!(!b.contains_key(&2));
     }
 
-    /// The sample file gives the same balances at every worker count.
+    /// The sample file gives the same balances at every worker count and
+    /// batch size.
     #[tokio::test(flavor = "multi_thread")]
     async fn sample_csv_is_identical_across_worker_counts() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/transactions.csv");
-        let mut source = CsvSource::from_path(&path).await.unwrap();
+        let mut source = CsvSource::from_path(&path, CsvOptions::default()).await.unwrap();
         let mut events = Vec::new();
         while let Some(tx) = source.next().await {
             events.push(Event::from(tx.unwrap()));
         }
         let reference = run_sequential(events.clone());
         for workers in [1, 2, 3, 8] {
-            let sharded = run_sharded(events.clone(), workers).await;
-            assert_eq!(sharded, reference, "{workers} workers");
+            for batch_size in [1, 7, EngineConfig::default().batch_size] {
+                let sharded = run_sharded(events.clone(), workers, batch_size).await;
+                assert_eq!(sharded, reference, "{workers} workers, batches of {batch_size}");
+            }
         }
+    }
+
+    /// A source fed by the test, which can go quiet like a live stream.
+    struct ChannelSource(mpsc::UnboundedReceiver<Tx>);
+
+    impl TxSource for ChannelSource {
+        async fn next(&mut self) -> Option<anyhow::Result<Tx>> {
+            self.0.recv().await.map(Ok)
+        }
+    }
+
+    /// Events in a partial batch reach the workers while the source is still
+    /// open but quiet, instead of waiting for the batch to fill.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partial_batches_are_flushed_when_the_source_goes_quiet() {
+        use std::sync::atomic::Ordering;
+
+        let (feed, rx) = mpsc::unbounded_channel();
+        let mut engine = ShardedEngine::new(EngineConfig {
+            workers: 2,
+            batch_size: 1024,
+            flush_after: Duration::from_millis(20),
+        });
+        let processed = engine.processed.clone();
+        let running = tokio::spawn(async move {
+            engine.run(ChannelSource(rx)).await.unwrap();
+            engine
+        });
+
+        for id in 0..3 {
+            feed.send(Tx::new(id, id as ClientId, TxType::Deposit { amount: Decimal::ONE })).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while processed.load(Ordering::Relaxed) < 3 {
+            assert!(std::time::Instant::now() < deadline, "partial batches were never flushed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // The source is still open; more events still go through.
+        feed.send(Tx::new(3, 0, TxType::Deposit { amount: Decimal::ONE })).unwrap();
+        drop(feed);
+        let b = balances(&running.await.unwrap().finish().await.unwrap());
+        assert_eq!(b[&0], (Decimal::TWO, Decimal::ZERO, false));
+        assert_eq!(b[&2], (Decimal::ONE, Decimal::ZERO, false));
     }
 }

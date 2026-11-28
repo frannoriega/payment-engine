@@ -174,7 +174,7 @@ mod tests {
     use super::EventProcessor;
     use crate::{
         event::Event,
-        source::{CsvSource, TxSource},
+        source::{CsvOptions, CsvSource, TxSource},
         types::{ClientId, Dispute, DisputeType, Entry, EntryType, TxId},
     };
 
@@ -822,7 +822,7 @@ mod tests {
     #[tokio::test]
     async fn sample_csv_produces_expected_balances() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
-        let mut source = CsvSource::from_path(dir.join("transactions.csv")).await.unwrap();
+        let mut source = CsvSource::from_path(dir.join("transactions.csv"), CsvOptions::default()).await.unwrap();
         let mut p = EventProcessor::new();
         let mut rows = 0;
         while let Some(tx) = source.next().await {

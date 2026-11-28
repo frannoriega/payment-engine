@@ -8,7 +8,7 @@ pub mod csv;
 
 use crate::transaction::Tx;
 
-pub use self::csv::CsvSource;
+pub use self::csv::{CsvOptions, CsvSource};
 
 pub trait TxSource {
     /// Returns the next transaction, or `None` once the source is exhausted.
