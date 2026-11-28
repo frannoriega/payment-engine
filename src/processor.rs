@@ -147,14 +147,15 @@ impl EventProcessor {
 mod tests {
     //! Tests for [`EventProcessor`].
     //!
-    //! Three layers:
+    //! Two layers:
     //! - unit tests, one per edge case, so a failure names the broken rule;
     //! - property tests (`#[proptest]` from `test-strategy`) that run random
     //!   streams of operations, with ids and clients drawn from small pools so
     //!   duplicates, cross-client disputes and post-chargeback activity come up
-    //!   all the time;
-    //! - an end-to-end run of `samples/transactions.csv` against its expected
-    //!   balances.
+    //!   all the time.
+    //!
+    //! The end-to-end run of `samples/transactions.csv` lives in
+    //! `export/csv.rs`, since the expected file is rounded output.
     //!
     //! Rules assumed (from the journal): a rejected transaction leaves state
     //! untouched; a dispute may push `available` below zero; anything touching a
@@ -162,9 +163,8 @@ mod tests {
     //! can't be disputed again.
 
     use std::{
-        collections::{BTreeMap, BTreeSet, HashMap},
+        collections::{BTreeMap, HashMap},
         ops::Range,
-        path::Path,
     };
 
     use proptest::{collection::vec, prelude::*};
@@ -174,7 +174,6 @@ mod tests {
     use super::EventProcessor;
     use crate::{
         event::Event,
-        source::{CsvOptions, CsvSource, TxSource},
         types::{ClientId, Dispute, DisputeType, Entry, EntryType, TxId},
     };
 
@@ -810,43 +809,5 @@ mod tests {
         prop_assert!(after.locked);
         prop_assert_eq!(after.held, Decimal::ZERO);
         prop_assert_eq!(after.available, before.available - amounts[pick]);
-    }
-
-    // ---------------------------------------------------------------------------
-    // Sample file, end to end
-    // ---------------------------------------------------------------------------
-
-    /// Runs `samples/transactions.csv` (1000 rows with all the edge cases above
-    /// mixed in) and checks the final balances against
-    /// `samples/transactions.expected.csv`.
-    #[tokio::test]
-    async fn sample_csv_produces_expected_balances() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
-        let mut source = CsvSource::from_path(dir.join("transactions.csv"), CsvOptions::default()).await.unwrap();
-        let mut p = EventProcessor::new();
-        let mut rows = 0;
-        while let Some(tx) = source.next().await {
-            rows += 1;
-            // Rejections are expected: the file is full of invalid transactions.
-            let _ = p.process(Event::from(tx.expect("sample rows are well-formed")));
-        }
-        assert_eq!(rows, 1000);
-
-        let expected = std::fs::read_to_string(dir.join("transactions.expected.csv")).unwrap();
-        let mut seen = BTreeSet::new();
-        for line in expected.lines().skip(1).filter(|l| !l.trim().is_empty()) {
-            let f: Vec<&str> = line.split(',').map(str::trim).collect();
-            let client: ClientId = f[0].parse().unwrap();
-            let want = Balance { available: d(f[1]), held: d(f[2]), locked: f[4].parse().unwrap() };
-            assert_eq!(want.total(), d(f[3]), "expected file is inconsistent for client {client}");
-            assert_eq!(balance(&p, client), want, "client {client}");
-            seen.insert(client);
-        }
-        // Any account not listed must be empty (e.g. only rejected activity).
-        for &client in p.accounts.keys() {
-            if !seen.contains(&client) {
-                assert_eq!(balance(&p, client), Balance::default(), "unexpected client {client}");
-            }
-        }
     }
 }

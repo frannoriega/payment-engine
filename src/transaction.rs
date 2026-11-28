@@ -41,12 +41,4 @@ impl Tx {
     pub fn tx_type(&self) -> &TxType {
         &self.tx_type
     }
-
-    pub fn amount(&self) -> Option<Decimal> {
-        match self.tx_type {
-            TxType::Deposit { amount } => Some(amount),
-            TxType::Withdrawal { amount } => Some(amount),
-            _ => None
-        }
-    }
 }

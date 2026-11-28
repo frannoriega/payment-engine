@@ -1,6 +1,6 @@
 type, client, tx, amount
 deposit, 7, 1, 269.1256
-deposit, 20, 2, 241.3484
+deposit, 20, 2, 241.348497
 deposit, 24, 3, 402
 deposit, 25, 4, 449.9644
 deposit, 24, 5, 449
@@ -182,7 +182,7 @@ withdrawal, 16, 141, 1148.3001
 deposit, 13, 142, 54
 deposit, 16, 143, 180.3
 deposit, 22, 144, 105.66
-deposit, 6, 107, 31.8068
+deposit, 5, 106, 31.8068
 deposit, 23, 145, 449.8475
 withdrawal, 15, 146, 6.4
 withdrawal, 8, 147, 477.9259
@@ -323,7 +323,7 @@ resolve, 23, 150,
 deposit, 20, 250, 9.5
 withdrawal, 9, 251, 103.3621
 deposit, 11, 252, 229.31
-deposit, 19, 232, 0.1
+deposit, 18, 226, 0.1
 dispute, 12, 13, 
 resolve, 23, 12, 
 deposit, 2, 253, 95.6
@@ -340,7 +340,7 @@ dispute, 21, 137,
 deposit, 4, 259, 285.1
 dispute, 12, 128, 
 withdrawal, 1, 260, 228.8019
-deposit, 6, 121, 29
+deposit, 7, 119, 29
 deposit, 14, 261, 59.06
 dispute, 21, 60, 
 deposit, 7, 262, 152.3
@@ -453,10 +453,10 @@ deposit, 6, 340, 0
 deposit, 1, 341, 438
 dispute, 5, 107, 
 deposit, 17, 342, 204.2148
-deposit, 2, 112, 41.0
+deposit, 12, 111, 41.0
 deposit, 22, 343, 51
 resolve, 21, 171, 
-deposit, 8, 87, 19.4381
+deposit, 8, 86, 19.4381
 deposit, 14, 344, 392.91
 resolve, 1, 24, 
 deposit, 3, 345, 41.1097
@@ -549,7 +549,7 @@ deposit, 25, 412, 16.21
 deposit, 2, 413, 278.8
 deposit, 9, 414, 201
 resolve, 11, 186, 
-deposit, 23, 123, 16.3
+deposit, 9, 121, 16.3
 withdrawal, 13, 415, 107.4002
 resolve, 1, 309, 
 deposit, 24, 416, 334.7
@@ -689,7 +689,7 @@ dispute, 23, 179,
 resolve, 22, 116, 
 withdrawal, 22, 512, 426.0740
 withdrawal, 4, 513, 2437.5658
-deposit, 1, 128, 6.2
+deposit, 1, 126, 6.2
 deposit, 11, 514, 90.9946
 deposit, 23, 515, 142.2
 resolve, 1, 181, 
@@ -786,7 +786,7 @@ dispute, 10, 318,
 deposit, 19, 589, 499.35
 deposit, 24, 590, 440.49
 withdrawal, 1, 591, 218.2603
-deposit, 17, 390, 46.3851
+deposit, 19, 381, 46.3851
 dispute, 11, 220, 
 deposit, 4, 592, 119.1352
 deposit, 11, 593, 91.0828

@@ -1,6 +1,7 @@
 mod account;
 mod engine;
 mod event;
+mod export;
 mod processor;
 mod source;
 mod threads;
@@ -13,6 +14,7 @@ use clap::{Parser, ValueEnum};
 
 use crate::{
     engine::{EngineConfig, ShardedEngine},
+    export::{AccountExport, CsvExport},
     source::{CsvOptions, CsvSource},
 };
 
@@ -27,6 +29,10 @@ struct Cli {
     /// Kind of transaction source `input` refers to.
     #[arg(long, value_enum, default_value_t = SourceKind::Csv)]
     source: SourceKind,
+
+    /// Where to export the final account states.
+    #[arg(long, value_enum, default_value_t = ExportKind::Stdout)]
+    export: ExportKind,
 
     /// Number of worker threads; clients are sharded across them
     /// (`client % workers`). Defaults to 25% of the available CPUs, or to
@@ -46,6 +52,12 @@ enum SourceKind {
     Csv,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum ExportKind {
+    /// CSV with a `client, available, held, total, locked` header, on stdout.
+    Stdout,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -61,7 +73,15 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // TODO: write the final account states to stdout as CSV.
-    let _processors = engine.finish().await?;
+    // Each client lives in exactly one shard, so the shards' accounts
+    // together are every account, once.
+    let processors = engine.finish().await?;
+    let accounts = processors.iter().flat_map(|p| p.accounts()).collect();
+
+    // Like `TxSource`, `AccountExport` isn't object-safe, so each export kind
+    // is matched here rather than boxed.
+    match cli.export {
+        ExportKind::Stdout => CsvExport::stdout().export(accounts).await?,
+    }
     Ok(())
 }
