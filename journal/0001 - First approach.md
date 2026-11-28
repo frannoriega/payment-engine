@@ -1,4 +1,4 @@
-# First thoughts
+# First approach
 ## Requirements
 I'm creating a simple payments engine that takes a CSV with a header and then a
 transaction per line; and output the balances of the involved clients.
