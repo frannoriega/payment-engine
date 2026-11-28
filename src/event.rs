@@ -1,0 +1,42 @@
+use crate::{
+    transaction::{Tx, TxType}, types::{Dispute, DisputeType, Entry, EntryType},
+};
+
+pub enum Event {
+    Entry(Entry),
+    Dispute(Dispute),
+}
+
+impl Event {
+    pub fn from(tx: Tx) -> Self {
+        match tx.tx_type() {
+            TxType::Deposit { amount } => Event::Entry(Entry {
+                id: tx.id(),
+                client: tx.client(),
+                amount: *amount,
+                entry_type: EntryType::Deposit,
+            }),
+            TxType::Withdraw { amount } => Event::Entry(Entry {
+                id: tx.id(),
+                client: tx.client(),
+                amount: *amount,
+                entry_type: EntryType::Withdraw,
+            }),
+            TxType::Dispute => Event::Dispute(Dispute {
+                id: tx.id(),
+                client: tx.client(),
+                dispute_type: DisputeType::Dispute,
+            }),
+            TxType::Resolve => Event::Dispute(Dispute {
+                id: tx.id(),
+                client: tx.client(),
+                dispute_type: DisputeType::Resolve,
+            }),
+            TxType::Chargeback => Event::Dispute(Dispute {
+                id: tx.id(),
+                client: tx.client(),
+                dispute_type: DisputeType::Chargeback,
+            }),
+        }
+    }
+}
