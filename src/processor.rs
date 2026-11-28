@@ -100,7 +100,10 @@ impl EventProcessor {
                     ));
                 }
                 if entry_state.disputed == DisputedState::Rejected {
-                    return Err(anyhow!("Transaction {} was rejected and cannot be disputed", id));
+                    return Err(anyhow!(
+                        "Transaction {} was rejected and cannot be disputed",
+                        id
+                    ));
                 }
                 let account = self
                     .accounts
@@ -199,19 +202,32 @@ mod tests {
     }
 
     fn bal(available: &str, held: &str, locked: bool) -> Balance {
-        Balance { available: d(available), held: d(held), locked }
+        Balance {
+            available: d(available),
+            held: d(held),
+            locked,
+        }
     }
 
     /// Balance of `client`; a client the processor never saw counts as empty.
     fn balance(p: &EventProcessor, client: ClientId) -> Balance {
         p.accounts
             .get(&client)
-            .map(|a| Balance { available: a.available, held: a.held, locked: a.locked })
+            .map(|a| Balance {
+                available: a.available,
+                held: a.held,
+                locked: a.locked,
+            })
             .unwrap_or_default()
     }
 
     fn entry(client: ClientId, id: TxId, amount: Decimal, entry_type: EntryType) -> Event {
-        Event::Entry(Entry { id, client, amount, entry_type })
+        Event::Entry(Entry {
+            id,
+            client,
+            amount,
+            entry_type,
+        })
     }
 
     fn dep(client: ClientId, id: TxId, amount: &str) -> Event {
@@ -223,7 +239,11 @@ mod tests {
     }
 
     fn claim(client: ClientId, id: TxId, dispute_type: DisputeType) -> Event {
-        Event::Dispute(Dispute { id, client, dispute_type })
+        Event::Dispute(Dispute {
+            id,
+            client,
+            dispute_type,
+        })
     }
 
     fn dispute(client: ClientId, id: TxId) -> Event {
@@ -248,7 +268,10 @@ mod tests {
     }
 
     fn rejects(p: &mut EventProcessor, e: Event) {
-        assert!(p.process(e).is_err(), "event was accepted but should be rejected");
+        assert!(
+            p.process(e).is_err(),
+            "event was accepted but should be rejected"
+        );
     }
 
     // ---------------------------------------------------------------------------
@@ -334,7 +357,15 @@ mod tests {
     #[test]
     fn any_claim_on_a_charged_back_tx_is_rejected() {
         let mut p = EventProcessor::new();
-        accept_all(&mut p, [dep(1, 1, "10"), dep(1, 2, "5"), dispute(1, 1), chargeback(1, 1)]);
+        accept_all(
+            &mut p,
+            [
+                dep(1, 1, "10"),
+                dep(1, 2, "5"),
+                dispute(1, 1),
+                chargeback(1, 1),
+            ],
+        );
         let after = bal("5", "0", true);
         assert_eq!(balance(&p, 1), after);
         rejects(&mut p, dispute(1, 1));
@@ -350,7 +381,15 @@ mod tests {
     #[test]
     fn locked_account_rejects_new_entries() {
         let mut p = EventProcessor::new();
-        accept_all(&mut p, [dep(1, 1, "10"), dep(1, 2, "5"), dispute(1, 1), chargeback(1, 1)]);
+        accept_all(
+            &mut p,
+            [
+                dep(1, 1, "10"),
+                dep(1, 2, "5"),
+                dispute(1, 1),
+                chargeback(1, 1),
+            ],
+        );
         rejects(&mut p, dep(1, 3, "100"));
         rejects(&mut p, wd(1, 4, "1"));
         assert_eq!(balance(&p, 1), bal("5", "0", true));
@@ -359,7 +398,15 @@ mod tests {
     #[test]
     fn locked_account_rejects_new_disputes() {
         let mut p = EventProcessor::new();
-        accept_all(&mut p, [dep(1, 1, "10"), dep(1, 2, "5"), dispute(1, 1), chargeback(1, 1)]);
+        accept_all(
+            &mut p,
+            [
+                dep(1, 1, "10"),
+                dep(1, 2, "5"),
+                dispute(1, 1),
+                chargeback(1, 1),
+            ],
+        );
         rejects(&mut p, dispute(1, 2));
         assert_eq!(balance(&p, 1), bal("5", "0", true));
     }
@@ -369,13 +416,16 @@ mod tests {
         // Current behaviour: tx 2 is mid-dispute when tx 1's chargeback locks the
         // account, so its 5 stay in `held` for good. Worth a product decision.
         let mut p = EventProcessor::new();
-        accept_all(&mut p, [
-            dep(1, 1, "10"),
-            dep(1, 2, "5"),
-            dispute(1, 1),
-            dispute(1, 2),
-            chargeback(1, 1),
-        ]);
+        accept_all(
+            &mut p,
+            [
+                dep(1, 1, "10"),
+                dep(1, 2, "5"),
+                dispute(1, 1),
+                dispute(1, 2),
+                chargeback(1, 1),
+            ],
+        );
         rejects(&mut p, resolve(1, 2));
         rejects(&mut p, chargeback(1, 2));
         assert_eq!(balance(&p, 1), bal("0", "5", true));
@@ -393,14 +443,17 @@ mod tests {
     #[test]
     fn locking_one_account_does_not_affect_others() {
         let mut p = EventProcessor::new();
-        accept_all(&mut p, [
-            dep(1, 1, "10"),
-            dep(2, 2, "7"),
-            dispute(1, 1),
-            chargeback(1, 1),
-            dep(2, 3, "3"),
-            wd(2, 4, "2"),
-        ]);
+        accept_all(
+            &mut p,
+            [
+                dep(1, 1, "10"),
+                dep(2, 2, "7"),
+                dispute(1, 1),
+                chargeback(1, 1),
+                dep(2, 3, "3"),
+                wd(2, 4, "2"),
+            ],
+        );
         assert_eq!(balance(&p, 2), bal("8", "0", false));
     }
 
@@ -521,7 +574,10 @@ mod tests {
     #[test]
     fn four_decimal_precision_is_exact() {
         let mut p = EventProcessor::new();
-        accept_all(&mut p, [dep(1, 1, "0.1"), dep(1, 2, "0.2"), dep(1, 3, "0.0001")]);
+        accept_all(
+            &mut p,
+            [dep(1, 1, "0.1"), dep(1, 2, "0.2"), dep(1, 3, "0.0001")],
+        );
         assert_eq!(balance(&p, 1).available, d("0.3001"));
         accept_all(&mut p, [wd(1, 4, "0.3001")]);
         assert_eq!(balance(&p, 1).available, Decimal::ZERO);
@@ -597,7 +653,9 @@ mod tests {
                 _ => c.client,
             };
             match self {
-                Op::Deposit { client, tx, amount } => entry(*client, *tx, *amount, EntryType::Deposit),
+                Op::Deposit { client, tx, amount } => {
+                    entry(*client, *tx, *amount, EntryType::Deposit)
+                }
                 Op::Withdrawal { client, tx, amount } => {
                     entry(*client, *tx, *amount, EntryType::Withdrawal)
                 }
@@ -652,16 +710,32 @@ mod tests {
                     match e.entry_type {
                         EntryType::Deposit => acc.available += e.amount,
                         EntryType::Withdrawal if e.amount > acc.available => {
-                            self.txs.insert(e.id, ModelTx { client: e.client, amount: e.amount, state: State::Rejected });
+                            self.txs.insert(
+                                e.id,
+                                ModelTx {
+                                    client: e.client,
+                                    amount: e.amount,
+                                    state: State::Rejected,
+                                },
+                            );
                             return false;
                         }
                         EntryType::Withdrawal => acc.available -= e.amount,
                     }
-                    self.txs.insert(e.id, ModelTx { client: e.client, amount: e.amount, state: State::Ok });
+                    self.txs.insert(
+                        e.id,
+                        ModelTx {
+                            client: e.client,
+                            amount: e.amount,
+                            state: State::Ok,
+                        },
+                    );
                     true
                 }
                 Event::Dispute(c) => {
-                    let Some(tx) = self.txs.get_mut(&c.id) else { return false };
+                    let Some(tx) = self.txs.get_mut(&c.id) else {
+                        return false;
+                    };
                     if tx.client != c.client {
                         return false;
                     }
@@ -705,10 +779,24 @@ mod tests {
             let for_processor = op.to_event(|tx| model.owner(tx));
             let expected = model.apply(&for_model);
             let actual = p.process(for_processor);
-            prop_assert_eq!(actual.is_ok(), expected, "step {}: {:?} -> {:?}", step, op, actual.err());
+            prop_assert_eq!(
+                actual.is_ok(),
+                expected,
+                "step {}: {:?} -> {:?}",
+                step,
+                op,
+                actual.err()
+            );
             for c in CLIENTS {
                 let want = model.accounts.get(&c).copied().unwrap_or_default();
-                prop_assert_eq!(balance(&p, c), want, "step {}: client {} after {:?}", step, c, op);
+                prop_assert_eq!(
+                    balance(&p, c),
+                    want,
+                    "step {}: client {} after {:?}",
+                    step,
+                    c,
+                    op
+                );
             }
         }
     }
@@ -732,7 +820,11 @@ mod tests {
             let before = snapshot(&p);
             // Capture what we need before `event` is moved into the processor.
             let (client, id, kind) = match &event {
-                Event::Entry(e) => (e.client, e.id, Some((e.amount, matches!(e.entry_type, EntryType::Deposit)))),
+                Event::Entry(e) => (
+                    e.client,
+                    e.id,
+                    Some((e.amount, matches!(e.entry_type, EntryType::Deposit))),
+                ),
                 Event::Dispute(c) => (c.client, c.id, None),
             };
             let is_chargeback = matches!(&event, Event::Dispute(c) if matches!(c.dispute_type, DisputeType::Chargeback));
@@ -740,7 +832,13 @@ mod tests {
             let after = snapshot(&p);
 
             if !accepted {
-                prop_assert_eq!(&after, &before, "step {}: rejected {:?} changed state", step, op);
+                prop_assert_eq!(
+                    &after,
+                    &before,
+                    "step {}: rejected {:?} changed state",
+                    step,
+                    op
+                );
                 continue;
             }
             match kind {
@@ -749,7 +847,12 @@ mod tests {
                     *expected_total.entry(client).or_default() += amount;
                 }
                 Some((amount, false)) => {
-                    prop_assert!(amount <= before[&client].available, "step {}: overdraft {:?}", step, op);
+                    prop_assert!(
+                        amount <= before[&client].available,
+                        "step {}: overdraft {:?}",
+                        step,
+                        op
+                    );
                     ledger.insert(id, (client, amount));
                     *expected_total.entry(client).or_default() -= amount;
                 }
@@ -761,7 +864,13 @@ mod tests {
 
             for c in CLIENTS {
                 let b = after[&c];
-                prop_assert!(b.held >= Decimal::ZERO, "step {}: client {} held {}", step, c, b.held);
+                prop_assert!(
+                    b.held >= Decimal::ZERO,
+                    "step {}: client {} held {}",
+                    step,
+                    c,
+                    b.held
+                );
                 let want = expected_total.get(&c).copied().unwrap_or_default();
                 prop_assert_eq!(b.total(), want, "step {}: client {} total", step, c);
                 if let Some(f) = frozen.get(&c) {
@@ -781,7 +890,8 @@ mod tests {
     ) {
         let mut p = EventProcessor::new();
         for (i, a) in amounts.iter().enumerate() {
-            p.process(entry(1, i as TxId, *a, EntryType::Deposit)).unwrap();
+            p.process(entry(1, i as TxId, *a, EntryType::Deposit))
+                .unwrap();
         }
         let before = balance(&p, 1);
         p.process(dispute(1, pick as TxId)).unwrap();
@@ -800,7 +910,8 @@ mod tests {
     ) {
         let mut p = EventProcessor::new();
         for (i, a) in amounts.iter().enumerate() {
-            p.process(entry(1, i as TxId, *a, EntryType::Deposit)).unwrap();
+            p.process(entry(1, i as TxId, *a, EntryType::Deposit))
+                .unwrap();
         }
         let before = balance(&p, 1);
         p.process(dispute(1, pick as TxId)).unwrap();

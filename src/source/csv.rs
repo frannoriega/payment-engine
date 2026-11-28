@@ -90,7 +90,9 @@ impl Columns {
         };
         let amount = || -> anyhow::Result<Decimal> {
             let raw = field(self.amount, "amount")?;
-            let amount: Decimal = raw.parse().with_context(|| format!("invalid amount `{raw}`"))?;
+            let amount: Decimal = raw
+                .parse()
+                .with_context(|| format!("invalid amount `{raw}`"))?;
             if amount.is_sign_negative() {
                 bail!("negative amount `{raw}`");
             }
@@ -98,9 +100,13 @@ impl Columns {
         };
 
         let id = field(self.id, "tx")?;
-        let id = id.parse().with_context(|| format!("invalid tx id `{id}`"))?;
+        let id = id
+            .parse()
+            .with_context(|| format!("invalid tx id `{id}`"))?;
         let client = field(self.client, "client")?;
-        let client = client.parse().with_context(|| format!("invalid client `{client}`"))?;
+        let client = client
+            .parse()
+            .with_context(|| format!("invalid client `{client}`"))?;
         let tx_type = match field(self.tx_type, "type")? {
             "deposit" => TxType::Deposit { amount: amount()? },
             "withdrawal" => TxType::Withdrawal { amount: amount()? },
@@ -160,18 +166,26 @@ fn parse_block(columns: &Columns, block: Block) -> Parsed {
                 // (a record never starts with a newline), then count
                 // newlines. Only bad records pay for this.
                 txs.push(tx.with_context(|| {
-                    let mut offset = record.position().map_or(0, |p| p.byte() as usize).min(data.len());
+                    let mut offset = record
+                        .position()
+                        .map_or(0, |p| p.byte() as usize)
+                        .min(data.len());
                     while matches!(data.get(offset), Some(b'\n' | b'\r')) {
                         offset += 1;
                     }
-                    let line = block.first_line + data[..offset].iter().filter(|&&b| b == b'\n').count() as u64;
+                    let line = block.first_line
+                        + data[..offset].iter().filter(|&&b| b == b'\n').count() as u64;
                     format!("line {line}")
                 }));
             }
             txs
         }
     };
-    Parsed { seq: block.seq, txs, permit: block.permit }
+    Parsed {
+        seq: block.seq,
+        txs,
+        permit: block.permit,
+    }
 }
 
 /// Where a block of target size `min_len` should end: just after the first
@@ -185,7 +199,11 @@ fn block_end(buf: &[u8], min_len: usize) -> Option<usize> {
 
 /// Reads from `input` until `buf` holds a whole block of target size
 /// `min_len` (see [`block_end`]), or the input ends. Returns whether it ended.
-async fn fill(input: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>, min_len: usize) -> std::io::Result<bool> {
+async fn fill(
+    input: &mut (impl AsyncRead + Unpin),
+    buf: &mut Vec<u8>,
+    min_len: usize,
+) -> std::io::Result<bool> {
     while block_end(buf, min_len).is_none() {
         buf.reserve(min_len.max(4096));
         if input.read_buf(buf).await? == 0 {
@@ -205,10 +223,15 @@ async fn read_blocks(
 ) {
     let (mut seq, mut first_line) = (0, 2);
     loop {
-        let Ok(permit) = in_flight.clone().acquire_owned().await else { return };
+        let Ok(permit) = in_flight.clone().acquire_owned().await else {
+            return;
+        };
         let mut buf = std::mem::take(&mut carry);
         let (data, done) = match fill(&mut input, &mut buf, block_size).await {
-            Err(e) => (Err(anyhow::Error::new(e).context("failed to read input")), true),
+            Err(e) => (
+                Err(anyhow::Error::new(e).context("failed to read input")),
+                true,
+            ),
             Ok(eof) => {
                 // The bytes past the block's end start the next block.
                 if let Some(end) = block_end(&buf, block_size) {
@@ -220,10 +243,21 @@ async fn read_blocks(
         if matches!(&data, Ok(d) if d.is_empty()) {
             return;
         }
-        let lines = data.as_ref().map_or(0, |d| d.iter().filter(|&&b| b == b'\n').count() as u64);
+        let lines = data
+            .as_ref()
+            .map_or(0, |d| d.iter().filter(|&&b| b == b'\n').count() as u64);
         // At EOF, `carry` may still hold several blocks' worth of lines.
         let done = done && carry.is_empty();
-        if blocks.send(Block { seq, first_line, data, permit }).is_err() || done {
+        if blocks
+            .send(Block {
+                seq,
+                first_line,
+                data,
+                permit,
+            })
+            .is_err()
+            || done
+        {
             return; // parsers are gone (source dropped), or the input ended
         }
         seq += 1;
@@ -257,9 +291,14 @@ impl CsvSource {
 
     /// Reads the header, then starts the reader task and parser threads.
     /// Must be called within a Tokio runtime.
-    pub async fn new(mut input: impl AsyncRead + Unpin + Send + 'static, options: CsvOptions) -> anyhow::Result<Self> {
+    pub async fn new(
+        mut input: impl AsyncRead + Unpin + Send + 'static,
+        options: CsvOptions,
+    ) -> anyhow::Result<Self> {
         let mut buf = Vec::new();
-        fill(&mut input, &mut buf, 1).await.context("failed to read header")?;
+        fill(&mut input, &mut buf, 1)
+            .await
+            .context("failed to read header")?;
         let header_end = block_end(&buf, 1).unwrap_or(buf.len());
         let carry = buf.split_off(header_end);
         let mut header = StringRecord::new();
@@ -276,18 +315,27 @@ impl CsvSource {
         let (parsed_tx, parsed) = mpsc::unbounded_channel();
 
         for _ in 0..parsers {
-            let (columns, block_rx, parsed_tx) = (columns.clone(), block_rx.clone(), parsed_tx.clone());
+            let (columns, block_rx, parsed_tx) =
+                (columns.clone(), block_rx.clone(), parsed_tx.clone());
             std::thread::spawn(move || {
                 loop {
                     // The lock is only held while waiting for the next block.
-                    let Ok(block) = block_rx.lock().unwrap().recv() else { return };
+                    let Ok(block) = block_rx.lock().unwrap().recv() else {
+                        return;
+                    };
                     if parsed_tx.send(parse_block(&columns, block)).is_err() {
                         return; // source dropped
                     }
                 }
             });
         }
-        tokio::spawn(read_blocks(input, carry, options.block_size.max(1), in_flight, block_tx));
+        tokio::spawn(read_blocks(
+            input,
+            carry,
+            options.block_size.max(1),
+            in_flight,
+            block_tx,
+        ));
 
         Ok(CsvSource {
             parsed,
@@ -324,7 +372,10 @@ impl TxSource for CsvSource {
                 // report it instead of silently truncating the input.
                 None if !self.ready.is_empty() => {
                     self.ready.clear();
-                    return Some(Err(anyhow!("block {} was lost: a parser thread failed", self.next_seq)));
+                    return Some(Err(anyhow!(
+                        "block {} was lost: a parser thread failed",
+                        self.next_seq
+                    )));
                 }
                 None => return None,
             }
@@ -354,7 +405,10 @@ mod tests {
     }
 
     fn opts(parsers: usize, block_size: usize) -> CsvOptions {
-        CsvOptions { parsers, block_size }
+        CsvOptions {
+            parsers,
+            block_size,
+        }
     }
 
     #[tokio::test]
@@ -365,7 +419,11 @@ mod tests {
                      dispute, 1, 1,\n\
                      resolve, 1, 1\n\
                      chargeback, 1, 1,\n";
-        let txs: Vec<Tx> = collect(input, CsvOptions::default()).await.into_iter().map(Result::unwrap).collect();
+        let txs: Vec<Tx> = collect(input, CsvOptions::default())
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
         assert_eq!(txs.len(), 5);
         assert_eq!(amount(&txs[0]), Some("1.5".parse().unwrap()));
         assert!(matches!(txs[1].tx_type(), TxType::Withdrawal { .. }));
@@ -390,21 +448,37 @@ mod tests {
     #[tokio::test]
     async fn columns_resolved_by_header_name() {
         let input = "tx,amount,type,client\n7,3,deposit,2\n";
-        let tx = collect(input, CsvOptions::default()).await.pop().unwrap().unwrap();
+        let tx = collect(input, CsvOptions::default())
+            .await
+            .pop()
+            .unwrap()
+            .unwrap();
         assert_eq!((tx.id(), tx.client()), (7, 2));
     }
 
     #[tokio::test]
     async fn missing_required_header_fails_on_open() {
-        assert!(CsvSource::new("type,client\n".as_bytes(), CsvOptions::default()).await.is_err());
-        assert!(CsvSource::new("".as_bytes(), CsvOptions::default()).await.is_err());
+        assert!(
+            CsvSource::new("type,client\n".as_bytes(), CsvOptions::default())
+                .await
+                .is_err()
+        );
+        assert!(
+            CsvSource::new("".as_bytes(), CsvOptions::default())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
     async fn last_line_without_newline_is_read() {
         let input = "type,client,tx,amount\ndeposit,1,1,1\ndeposit,1,2,2";
         for block_size in [1, 5, 1024] {
-            let ids: Vec<_> = collect(input, opts(2, block_size)).await.into_iter().map(|t| t.unwrap().id()).collect();
+            let ids: Vec<_> = collect(input, opts(2, block_size))
+                .await
+                .into_iter()
+                .map(|t| t.unwrap().id())
+                .collect();
             assert_eq!(ids, [1, 2], "block size {block_size}");
         }
     }
@@ -419,8 +493,14 @@ mod tests {
                      deposit,1,4,1\n";
         for block_size in [1, 16, 1024] {
             let results = collect(input, opts(3, block_size)).await;
-            let err = results.iter().find_map(|r| r.as_ref().err()).expect("one bad row");
-            assert!(err.to_string().contains("line 5"), "block size {block_size}: {err:#}");
+            let err = results
+                .iter()
+                .find_map(|r| r.as_ref().err())
+                .expect("one bad row");
+            assert!(
+                err.to_string().contains("line 5"),
+                "block size {block_size}: {err:#}"
+            );
             assert_eq!(results.len(), 4, "block size {block_size}");
         }
     }
@@ -432,12 +512,17 @@ mod tests {
     async fn output_order_is_independent_of_parsers_and_block_size() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/transactions.csv");
         let summary = |txs: Vec<anyhow::Result<Tx>>| -> Vec<(u32, u16, Option<Decimal>)> {
-            txs.into_iter().map(|t| t.unwrap()).map(|t| (t.id(), t.client(), amount(&t))).collect()
+            txs.into_iter()
+                .map(|t| t.unwrap())
+                .map(|t| (t.id(), t.client(), amount(&t)))
+                .collect()
         };
         let mut reference = None;
         for parsers in [1, 2, 8] {
             for block_size in [1, 100, 4096, 1 << 20] {
-                let mut source = CsvSource::from_path(&path, opts(parsers, block_size)).await.unwrap();
+                let mut source = CsvSource::from_path(&path, opts(parsers, block_size))
+                    .await
+                    .unwrap();
                 let mut txs = Vec::new();
                 while let Some(tx) = source.next().await {
                     txs.push(tx);

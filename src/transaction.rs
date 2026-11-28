@@ -8,7 +8,7 @@ pub enum TxType {
     Withdrawal { amount: Decimal },
     Dispute,
     Resolve,
-    Chargeback
+    Chargeback,
 }
 
 pub struct Tx {
@@ -26,7 +26,7 @@ impl Tx {
         Tx {
             id,
             client,
-            tx_type
+            tx_type,
         }
     }
 

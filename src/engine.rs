@@ -140,7 +140,13 @@ impl ShardedEngine {
                     }
                     processor
                 });
-                (Shard { queue, pending: Vec::with_capacity(batch_size) }, worker)
+                (
+                    Shard {
+                        queue,
+                        pending: Vec::with_capacity(batch_size),
+                    },
+                    worker,
+                )
             })
             .unzip();
         ShardedEngine {
@@ -164,7 +170,9 @@ impl ShardedEngine {
             let Some(tx) = self.next_or_flush(pin!(source.next())).await? else {
                 return Ok(());
             };
-            let routed = tx.map(Event::from).and_then(|event| Ok((self.route(&event)?, event)));
+            let routed = tx
+                .map(Event::from)
+                .and_then(|event| Ok((self.route(&event)?, event)));
             match routed {
                 Ok((shard, event)) => self.push(shard, event).await?,
                 Err(e) => eprintln!("skipping transaction: {e:#}"),
@@ -175,10 +183,15 @@ impl ShardedEngine {
     /// Waits for `next`, sending the partial batches whenever the oldest
     /// unsent event has waited `flush_after` in the meantime. `next` is
     /// polled to completion, never dropped, so it needn't be cancel-safe.
-    async fn next_or_flush<T>(&mut self, mut next: Pin<&mut impl Future<Output = T>>) -> anyhow::Result<T> {
+    async fn next_or_flush<T>(
+        &mut self,
+        mut next: Pin<&mut impl Future<Output = T>>,
+    ) -> anyhow::Result<T> {
         // Fast path: the source already has the next transaction, so no
         // timer is created.
-        if let Poll::Ready(value) = std::future::poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await {
+        if let Poll::Ready(value) =
+            std::future::poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await
+        {
             return Ok(value);
         }
         while let Some(since) = self.oldest_pending {
@@ -226,7 +239,11 @@ impl ShardedEngine {
                 if let Some(&owner) = self.owners.get(&dispute.id)
                     && owner != dispute.client
                 {
-                    bail!("Client {} cannot dispute client's {} entry", dispute.client, owner);
+                    bail!(
+                        "Client {} cannot dispute client's {} entry",
+                        dispute.client,
+                        owner
+                    );
                 }
                 dispute.client
             }
@@ -284,7 +301,11 @@ mod tests {
     };
 
     fn config(workers: usize, batch_size: usize) -> EngineConfig {
-        EngineConfig { workers, batch_size, ..EngineConfig::default() }
+        EngineConfig {
+            workers,
+            batch_size,
+            ..EngineConfig::default()
+        }
     }
 
     type Balances = BTreeMap<ClientId, (Decimal, Decimal, bool)>;
@@ -360,7 +381,14 @@ mod tests {
     #[tokio::test]
     async fn cross_client_id_reuse_is_rejected_by_the_router() {
         let mut engine = ShardedEngine::new(config(4, 1));
-        let dep = |client, id| Event::Entry(Entry { id, client, amount: Decimal::ONE, entry_type: EntryType::Deposit });
+        let dep = |client, id| {
+            Event::Entry(Entry {
+                id,
+                client,
+                amount: Decimal::ONE,
+                entry_type: EntryType::Deposit,
+            })
+        };
         engine.dispatch(dep(1, 7)).await.unwrap();
         assert!(engine.dispatch(dep(2, 7)).await.is_err());
         // Same-client reuse passes the router; the shard rejects it.
@@ -375,7 +403,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn sample_csv_is_identical_across_worker_counts() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/transactions.csv");
-        let mut source = CsvSource::from_path(&path, CsvOptions::default()).await.unwrap();
+        let mut source = CsvSource::from_path(&path, CsvOptions::default())
+            .await
+            .unwrap();
         let mut events = Vec::new();
         while let Some(tx) = source.next().await {
             events.push(Event::from(tx.unwrap()));
@@ -384,7 +414,10 @@ mod tests {
         for workers in [1, 2, 3, 8] {
             for batch_size in [1, 7, EngineConfig::default().batch_size] {
                 let sharded = run_sharded(events.clone(), workers, batch_size).await;
-                assert_eq!(sharded, reference, "{workers} workers, batches of {batch_size}");
+                assert_eq!(
+                    sharded, reference,
+                    "{workers} workers, batches of {batch_size}"
+                );
             }
         }
     }
@@ -417,16 +450,33 @@ mod tests {
         });
 
         for id in 0..3 {
-            feed.send(Tx::new(id, id as ClientId, TxType::Deposit { amount: Decimal::ONE })).unwrap();
+            feed.send(Tx::new(
+                id,
+                id as ClientId,
+                TxType::Deposit {
+                    amount: Decimal::ONE,
+                },
+            ))
+            .unwrap();
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while processed.load(Ordering::Relaxed) < 3 {
-            assert!(std::time::Instant::now() < deadline, "partial batches were never flushed");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "partial batches were never flushed"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
         // The source is still open; more events still go through.
-        feed.send(Tx::new(3, 0, TxType::Deposit { amount: Decimal::ONE })).unwrap();
+        feed.send(Tx::new(
+            3,
+            0,
+            TxType::Deposit {
+                amount: Decimal::ONE,
+            },
+        ))
+        .unwrap();
         drop(feed);
         let b = balances(&running.await.unwrap().finish().await.unwrap());
         assert_eq!(b[&0], (Decimal::TWO, Decimal::ZERO, false));

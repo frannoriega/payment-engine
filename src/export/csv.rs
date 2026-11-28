@@ -52,7 +52,10 @@ fn amount(value: Decimal) -> String {
 
 /// Writes a header and one row per account, sorted by client so the output
 /// doesn't depend on how clients were spread across workers.
-fn write_accounts(mut out: impl Write, accounts: impl IntoIterator<Item = Account>) -> std::io::Result<()> {
+fn write_accounts(
+    mut out: impl Write,
+    accounts: impl IntoIterator<Item = Account>,
+) -> std::io::Result<()> {
     let mut accounts: Vec<Account> = accounts.into_iter().collect();
     accounts.sort_unstable_by_key(|a| a.client);
     writeln!(out, "client,available,held,total,locked")?;
@@ -85,7 +88,12 @@ mod tests {
     }
 
     fn account(client: u16, available: &str, held: &str, locked: bool) -> Account {
-        Account { client, available: d(available), held: d(held), locked }
+        Account {
+            client,
+            available: d(available),
+            held: d(held),
+            locked,
+        }
     }
 
     fn render(accounts: Vec<Account>) -> String {
@@ -134,7 +142,10 @@ mod tests {
 
     #[test]
     fn rows_are_sorted_by_client() {
-        let out = render(vec![account(3, "1", "0", false), account(1, "2", "0", true)]);
+        let out = render(vec![
+            account(3, "1", "0", false),
+            account(1, "2", "0", true),
+        ]);
         assert_eq!(
             out,
             "client,available,held,total,locked\n1,2.0000,0.0000,2.0000,true\n3,1.0000,0.0000,1.0000,false\n"
@@ -148,7 +159,13 @@ mod tests {
             .filter(|l| !l.trim().is_empty())
             .map(|line| {
                 let f: Vec<&str> = line.split(',').map(str::trim).collect();
-                (f[0].parse().unwrap(), d(f[1]), d(f[2]), d(f[3]), f[4].parse().unwrap())
+                (
+                    f[0].parse().unwrap(),
+                    d(f[1]),
+                    d(f[2]),
+                    d(f[3]),
+                    f[4].parse().unwrap(),
+                )
             })
             .collect()
     }
@@ -160,20 +177,36 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn sample_csv_output_matches_expected_file() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
-        let source = CsvSource::from_path(dir.join("transactions.csv"), CsvOptions::default()).await.unwrap();
+        let source = CsvSource::from_path(dir.join("transactions.csv"), CsvOptions::default())
+            .await
+            .unwrap();
         let mut engine = ShardedEngine::new(EngineConfig::default());
         engine.run(source).await.unwrap();
-        let accounts = engine.finish().await.unwrap().iter().flat_map(|p| p.accounts()).collect();
+        let accounts = engine
+            .finish()
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|p| p.accounts())
+            .collect();
         let output = render(accounts);
 
         let expected = std::fs::read_to_string(dir.join("transactions.expected.csv")).unwrap();
         for (client, available, held, total, _) in parse_rows(&expected) {
-            assert_eq!(available + held, total, "expected file is inconsistent for client {client}");
+            assert_eq!(
+                available + held,
+                total,
+                "expected file is inconsistent for client {client}"
+            );
         }
         assert_eq!(parse_rows(&output), parse_rows(&expected));
         for line in output.lines().skip(1) {
             for field in line.split(',').skip(1).take(3) {
-                assert_eq!(field.split('.').nth(1).map(str::len), Some(4), "`{field}` in `{line}`");
+                assert_eq!(
+                    field.split('.').nth(1).map(str::len),
+                    Some(4),
+                    "`{field}` in `{line}`"
+                );
             }
         }
     }

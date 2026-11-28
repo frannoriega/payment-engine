@@ -7,7 +7,7 @@ pub struct Account {
     pub client: u16,
     pub available: Decimal,
     pub held: Decimal,
-    pub locked: bool
+    pub locked: bool,
 }
 
 impl Account {
@@ -20,4 +20,3 @@ impl Account {
         }
     }
 }
-

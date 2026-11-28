@@ -62,14 +62,22 @@ enum ExportKind {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let (workers, parsers) = threads::split(threads::available(), cli.workers, cli.parsers);
-    let mut engine = ShardedEngine::new(EngineConfig { workers, ..EngineConfig::default() });
+    let mut engine = ShardedEngine::new(EngineConfig {
+        workers,
+        ..EngineConfig::default()
+    });
 
     // `TxSource` uses `async fn`, so it isn't object-safe: each source kind is
     // built here and handed to the generic `run` instead of a `Box<dyn _>`.
     match cli.source {
         SourceKind::Csv => {
-            let options = CsvOptions { parsers, ..CsvOptions::default() };
-            engine.run(CsvSource::from_path(&cli.input, options).await?).await?
+            let options = CsvOptions {
+                parsers,
+                ..CsvOptions::default()
+            };
+            engine
+                .run(CsvSource::from_path(&cli.input, options).await?)
+                .await?
         }
     }
 

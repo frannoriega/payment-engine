@@ -37,7 +37,10 @@ fn main() -> std::io::Result<()> {
     let rows: u64 = args.next().map_or(1_000_000, |a| a.parse().expect("rows"));
     let clients: u64 = args.next().map_or(10_000, |a| a.parse().expect("clients"));
     let chargebacks = args.next().is_none_or(|a| a != "0");
-    assert!((1..=u16::MAX as u64 + 1).contains(&clients), "clients must fit in u16");
+    assert!(
+        (1..=u16::MAX as u64 + 1).contains(&clients),
+        "clients must fit in u16"
+    );
 
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut out = BufWriter::new(std::io::stdout().lock());
@@ -71,14 +74,24 @@ fn main() -> std::io::Result<()> {
             601..=3600 => {
                 let client = rng.below(clients);
                 let amount = rng.below(50_000); // up to 5.0000
-                writeln!(out, "withdrawal,{client},{next_id},{}.{:04}", amount / 10_000, amount % 10_000)?;
+                writeln!(
+                    out,
+                    "withdrawal,{client},{next_id},{}.{:04}",
+                    amount / 10_000,
+                    amount % 10_000
+                )?;
                 next_id += 1;
             }
             // The rest: deposits.
             _ => {
                 let client = rng.below(clients);
                 let amount = rng.below(1_000_000); // up to 100.0000
-                writeln!(out, "deposit,{client},{next_id},{}.{:04}", amount / 10_000, amount % 10_000)?;
+                writeln!(
+                    out,
+                    "deposit,{client},{next_id},{}.{:04}",
+                    amount / 10_000,
+                    amount % 10_000
+                )?;
                 deposits.push((next_id, client));
                 // Bound memory: only recent deposits stay disputable.
                 if deposits.len() > 100_000 {

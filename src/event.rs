@@ -1,5 +1,6 @@
 use crate::{
-    transaction::{Tx, TxType}, types::{Dispute, DisputeType, Entry, EntryType},
+    transaction::{Tx, TxType},
+    types::{Dispute, DisputeType, Entry, EntryType},
 };
 
 #[derive(Clone, Debug)]
