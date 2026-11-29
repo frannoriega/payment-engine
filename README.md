@@ -30,10 +30,11 @@ client,available,held,total,locked
 ```
 
 `stdout` only ever carries the accounts CSV. 
-Logs, including every skipped transaction, go to `stderr`. They should ideally go to `stdout` or
-some other storage (like a file); but since exports are made to `stdout` by default, then logs go to
-`stderr` to avoid contamination. If other export mechanisms are added (or better yet, `stdout`
-exports are gone), then logs should go to `stdout`.
+Logs, including every skipped transaction, go to `stderr`. For a CLI that's the convention:
+`stdout` is the program's data, `stderr` its diagnostics, so `> accounts.csv` captures only the
+accounts. If this became a long-running service exporting somewhere else (a database, a queue),
+logs could go to `stdout` as an event stream for the platform to collect, as is common for
+containerised services, or straight to a log pipeline.
 
 ### Options
 
@@ -101,10 +102,13 @@ Log verbosity comes from `RUST_LOG` (default `warn`), for example
 - **Disputes can push `available` below zero** if the funds were already
   spent. A chargeback can then leave the client in debt.
 - **Only the client who owns a transaction can dispute, resolve or charge
-  it back.** This is arguably not what we really want (or at least it's weird that a client would
-  resolve its own disputes), but since we only know of different clients, I did
-  that for the sake of ownership. In real life, the resolution would be made by the bank, probably;
-  not the client itself. Also, claims on unknown transactions are ignored.
+  it back.** For disputes this matches the spec, which defines a dispute as
+  the client's claim. Resolves and chargebacks are different: in real life
+  they'd come from the bank or payment partner after investigating, not from
+  the client. In this format every row carries a client id, so requiring it to
+  match the transaction's owner is a consistency check that stops one client
+  from touching another's money. Claims on unknown transactions are ignored, as
+  the spec asks (logged and skipped).
 - **The dispute lifecycle runs one way:** undisputed → disputed → resolved or
   charged back. A resolve or chargeback needs an open dispute. A transaction
   that has been settled can't be disputed again.
@@ -114,12 +118,21 @@ Log verbosity comes from `RUST_LOG` (default `warn`), for example
   a product decision. I made the decision to disallow disputes or resolutions for locked accounts,
   but it's an easy fix if we want to allow those to happen in locked accounts.
 - **Disputing a withdrawal uses the same arithmetic as disputing a deposit**
-  (`available -= amount`, `held += amount`). This is debatable, and a test
-  pins it so any change has to be deliberate. My interpretation is "the client made a withdrawal
-  that's being disputed; since the money is already out (withdrawn), we are still taking the same
-  amount from `available` as collateral until resolved. If the client didn't have sufficient funds,
-  `available` goes negative (they owe the bank?)". Seems reasonable enough for the sake of this
-  project. Can be easily changed as well.
+  (`available -= amount`, `held += amount`, `total` unchanged). A test pins it
+  so any change has to be deliberate.
+  1. This is the spec's rule applied literally, on purpose: it defines a
+     dispute that way and doesn't limit disputes to deposits.
+  2. In a real system it would work differently. A dispute is a claim that a
+     transaction should be reversed. Reversing a deposit takes money from the
+     client, which is what holding it protects against. Reversing a withdrawal
+     gives money *back* to the client: the money already left, and the claim
+     is that it shouldn't have. So a disputed withdrawal would be a
+     provisional credit (`held += amount`, `available` unchanged, `total` up),
+     a resolve would remove that credit, and a chargeback would move it into
+     `available`. With the literal rule, a withdrawal that's disputed and
+     charged back is taken from the client a second time.
+  3. Many real systems only allow disputes on deposits. Whether withdrawals
+     can be disputed at all is a product question.
 - **Zero-amount deposits are accepted.** No harm, no foul.
 
 ### Output

@@ -680,9 +680,10 @@ mod tests {
 
     #[test]
     fn disputing_a_withdrawal_holds_its_amount() {
-        // Current behaviour: same arithmetic as a deposit (available -= amount,
-        // held += amount). Arguably a disputed withdrawal should *credit* the
-        // client instead. This test pins today's behaviour; revisit if that changes.
+        // The spec's dispute rule, applied literally: same arithmetic as a
+        // deposit (available -= amount, held += amount, total unchanged). In a
+        // real system a disputed withdrawal would rather be a provisional
+        // *credit* (see README). This test pins the literal rule.
         let mut p = EventProcessor::new();
         accept_all(&mut p, [dep(1, 1, "10"), wd(1, 2, "4"), dispute(1, 2)]);
         assert_eq!(balance(&p, 1), bal("2", "4", false));
