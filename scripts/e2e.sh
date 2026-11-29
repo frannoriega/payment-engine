@@ -60,8 +60,6 @@ normalize() {
     awk -F, -v OFS=, '{
         for (i = 1; i <= NF; i++) {
             gsub(/^[ \t]+|[ \t\r]+$/, "", $i)
-            if ($i ~ /^-?[0-9]+\.[0-9]*$/) { sub(/0+$/, "", $i); sub(/\.$/, "", $i) }
-            if ($i == "-0") $i = "0"
         }
         print
     }' "$1" | { IFS= read -r header; echo "$header"; sort -t, -k1,1n; }
