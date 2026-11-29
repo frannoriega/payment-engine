@@ -1,12 +1,51 @@
 use std::collections::{HashMap, hash_map::Entry as Slot};
 
-use anyhow::anyhow;
-
 use crate::{
     account::Account,
     event::Event,
     types::{ClientId, DisputeType, Entry, EntryType, TxId},
 };
+
+/// Why an event was rejected. Rejected events leave every account untouched.
+///
+/// The transaction id and client aren't repeated here: whoever reports the
+/// rejection already has the event, so it logs them as separate fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Rejection {
+    #[error("transaction id is already in use")]
+    DuplicateId,
+    #[error("account is locked")]
+    AccountLocked,
+    #[error("insufficient available funds")]
+    InsufficientFunds,
+    #[error("referenced transaction does not exist")]
+    UnknownTx,
+    #[error("referenced transaction belongs to client {owner}")]
+    ForeignTx { owner: ClientId },
+    #[error("referenced transaction was rejected and cannot be disputed")]
+    RejectedTx,
+    #[error("transaction is already disputed or was settled")]
+    AlreadyDisputed,
+    #[error("transaction is not under dispute")]
+    NotDisputed,
+}
+
+impl Rejection {
+    /// Short, fixed label for metrics (`reason="..."`): bounded cardinality,
+    /// unlike the message, which may carry a client id.
+    pub fn label(self) -> &'static str {
+        match self {
+            Rejection::DuplicateId => "duplicate_id",
+            Rejection::AccountLocked => "account_locked",
+            Rejection::InsufficientFunds => "insufficient_funds",
+            Rejection::UnknownTx => "unknown_tx",
+            Rejection::ForeignTx { .. } => "foreign_tx",
+            Rejection::RejectedTx => "rejected_tx",
+            Rejection::AlreadyDisputed => "already_disputed",
+            Rejection::NotDisputed => "not_disputed",
+        }
+    }
+}
 
 #[derive(PartialEq)]
 enum DisputedState {
@@ -44,14 +83,22 @@ impl EventProcessor {
         self.accounts.values().copied().collect()
     }
 
-    pub fn process(&mut self, event: Event) -> Result<(), anyhow::Error> {
+    /// Accounts this processor holds.
+    pub fn account_count(&self) -> usize {
+        self.accounts.len()
+    }
+
+    /// Entries (deposits and withdrawals) kept for future disputes. This is
+    /// what grows with the input, so it's the processor's memory footprint.
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn process(&mut self, event: Event) -> Result<(), Rejection> {
         match event {
             Event::Entry(entry) => {
-                let id = entry.id;
-                let slot = match self.entries.entry(id) {
-                    Slot::Occupied(_) => {
-                        return Err(anyhow!("Transaction already exists with id {}", id));
-                    }
+                let slot = match self.entries.entry(entry.id) {
+                    Slot::Occupied(_) => return Err(Rejection::DuplicateId),
                     Slot::Vacant(slot) => slot,
                 };
                 let client = entry.client;
@@ -60,10 +107,7 @@ impl EventProcessor {
                     .entry(client)
                     .or_insert_with(|| Account::empty(client));
                 if account.locked {
-                    return Err(anyhow!(
-                        "Cannot move funds from locked account of client {}",
-                        client
-                    ));
+                    return Err(Rejection::AccountLocked);
                 }
                 match entry.entry_type {
                     EntryType::Deposit => account.available += entry.amount,
@@ -74,7 +118,7 @@ impl EventProcessor {
                                 entry,
                                 disputed: DisputedState::Rejected,
                             });
-                            return Err(anyhow!("Cannot withdraw more funds than those available"));
+                            return Err(Rejection::InsufficientFunds);
                         }
                         account.available -= entry.amount
                     }
@@ -85,39 +129,31 @@ impl EventProcessor {
                 });
             }
             Event::Dispute(dispute) => {
-                let id = dispute.id;
                 let client = dispute.client;
                 let entry_state = self
                     .entries
-                    .get_mut(&id)
-                    .ok_or_else(|| anyhow!("Entry {} does not exist", id))?;
-                let disputed_entry_client = entry_state.entry.client;
-                if disputed_entry_client != client {
-                    return Err(anyhow!(
-                        "Client {} cannot dispute client's {} entry",
-                        client,
-                        disputed_entry_client
-                    ));
+                    .get_mut(&dispute.id)
+                    .ok_or(Rejection::UnknownTx)?;
+                let owner = entry_state.entry.client;
+                if owner != client {
+                    return Err(Rejection::ForeignTx { owner });
                 }
                 if entry_state.disputed == DisputedState::Rejected {
-                    return Err(anyhow!(
-                        "Transaction {} was rejected and cannot be disputed",
-                        id
-                    ));
+                    return Err(Rejection::RejectedTx);
                 }
                 let account = self
                     .accounts
                     .entry(client)
                     .or_insert_with(|| Account::empty(client));
                 if account.locked {
-                    return Err(anyhow!("Cannot dispute transaction on a locked account"));
+                    return Err(Rejection::AccountLocked);
                 }
                 let amount = entry_state.entry.amount;
                 let disputed = &entry_state.disputed;
                 match dispute.dispute_type {
                     DisputeType::Dispute => {
                         if !matches!(disputed, DisputedState::Undisputed) {
-                            return Err(anyhow!("Transaction {} was already disputed", id));
+                            return Err(Rejection::AlreadyDisputed);
                         }
                         entry_state.disputed = DisputedState::Disputed;
                         account.available -= amount;
@@ -125,7 +161,7 @@ impl EventProcessor {
                     }
                     DisputeType::Resolve => {
                         if !matches!(disputed, DisputedState::Disputed) {
-                            return Err(anyhow!("Cannot resolve undisputed transaction {}", id));
+                            return Err(Rejection::NotDisputed);
                         }
                         entry_state.disputed = DisputedState::Resolved;
                         account.available += amount;
@@ -133,7 +169,7 @@ impl EventProcessor {
                     }
                     DisputeType::Chargeback => {
                         if !matches!(disputed, DisputedState::Disputed) {
-                            return Err(anyhow!("Cannot chargeback undisputed transaction {}", id));
+                            return Err(Rejection::NotDisputed);
                         }
                         entry_state.disputed = DisputedState::Chargedback;
                         account.held -= amount;

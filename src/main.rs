@@ -4,11 +4,12 @@ mod event;
 mod export;
 mod processor;
 mod source;
+mod telemetry;
 mod threads;
 mod transaction;
 mod types;
 
-use std::path::PathBuf;
+use std::{net::SocketAddr, path::PathBuf, time::Instant};
 
 use clap::{Parser, ValueEnum};
 
@@ -44,6 +45,16 @@ struct Cli {
     /// available CPUs, or to the CPUs `--workers` leaves.
     #[arg(long)]
     parsers: Option<usize>,
+
+    /// Serve Prometheus metrics at `http://ADDR/metrics` while running,
+    /// e.g. `127.0.0.1:9000`.
+    #[arg(long, value_name = "ADDR")]
+    metrics_addr: Option<SocketAddr>,
+
+    /// Print all metrics to stderr, in the Prometheus text format, when the
+    /// run ends.
+    #[arg(long)]
+    metrics_dump: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -61,7 +72,17 @@ enum ExportKind {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    telemetry::init_logging();
+    // Installed before anything registers a metric: handles taken earlier
+    // would stay no-ops.
+    let metrics = (cli.metrics_addr.is_some() || cli.metrics_dump)
+        .then(|| telemetry::Metrics::install(cli.metrics_addr))
+        .transpose()?;
+    let started = Instant::now();
+
     let (workers, parsers) = threads::split(threads::available(), cli.workers, cli.parsers);
+    telemetry::record_threads(workers, parsers);
+    tracing::info!(workers, parsers, input = %cli.input.display(), "starting");
     let mut engine = ShardedEngine::new(EngineConfig {
         workers,
         ..EngineConfig::default()
@@ -84,12 +105,24 @@ async fn main() -> anyhow::Result<()> {
     // Each client lives in exactly one shard, so the shards' accounts
     // together are every account, once.
     let processors = engine.finish().await?;
-    let accounts = processors.iter().flat_map(|p| p.accounts()).collect();
+    let accounts: Vec<_> = processors.iter().flat_map(|p| p.accounts()).collect();
 
     // Like `TxSource`, `AccountExport` isn't object-safe, so each export kind
     // is matched here rather than boxed.
+    let count = accounts.len();
     match cli.export {
         ExportKind::Stdout => CsvExport::stdout().export(accounts).await?,
+    }
+    tracing::info!(
+        accounts = count,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "done"
+    );
+
+    if cli.metrics_dump
+        && let Some(metrics) = &metrics
+    {
+        eprint!("{}", metrics.render());
     }
     Ok(())
 }

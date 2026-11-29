@@ -1,0 +1,719 @@
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Sonnet 5.5 · Claude Pro
+ ▝▝   ▝▝   ~/…/payment-engine
+
+
+❯ /clear                                                                        
+
+❯ I want to add instrumentation to this project:                                
+  - Logs: we should make sure that failure particularly show the relevant       
+  context information (tx, client, reason); since those failures are            
+  ignored/skipped, log them as warnings. Also, keep logging off the hot path;   
+  and only log as DEBUG/TRACE there                                             
+  - Metrics: counters for different event types (for both entry event types and 
+  dispute event types) and gauges for app resource consumption (CPU, threads);  
+  if you have other metrics that you think are a good fit, feel free to add     
+  them and report what they are and why they add value at the end               
+
+  Read 1 file, ran 4 shell commands (ctrl+o to expand)
+
+⏺ Bash(cargo add tracing tracing-subscriber --features
+      tracing-subscriber/env-filter 2>&1 | tail -3 && cargo add metrics
+      metrics-process thiserror 2>&1 | tail -3 && ca…)
+  ⎿        Adding tracing-log v0.2.0
+           Adding tracing-subscriber v0.3.23
+           Adding valuable v0.1.1
+     … +23 lines (ctrl+o to expand)
+  ⎿  Updated Cargo.toml +6
+       7  anyhow = "1.0.105"
+       8  clap = { version = "4.6.10", features = ["derive"] }
+       9  csv = "1.3"
+      10 +metrics = "0.24.6"                                             
+      11 +metrics-exporter-prometheus = { version = "0.18.3", default-fea
+         +tures = false, features = ["http-listener"] }                  
+      12 +metrics-process = "2.4.3"                                      
+      13  rust_decimal = "1.43"
+      14 +thiserror = "2.0.21"                                           
+      15  tokio = { version = "1", features = ["full"] }
+      16 +tracing = "0.1.44"                                             
+      17 +tracing-subscriber = { version = "0.3.23", features = ["env-fil
+         +ter"] }                                                        
+      18 
+      19  [dev-dependencies]
+      20  proptest = "1.12.0"
+  ⎿  … +1 file changed
+     Cargo.lock
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Dependencies are in; now checking the Prometheus exporter API before wiring it
+  up.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Now writing the telemetry module, typed rejections, and wiring them into the
+  engine.
+
+⏺ Bash(cargo add libc --target 'cfg(unix)' 2>&1 | tail -1 && sed -n 330,420p
+      src/processor.rs | head -5 && grep -n "process(" src/processor.rs | head
+      -5 && sed -n 380,…)
+  ⎿               - use_std
+         // ---------------------------------------------------------------
+     ------------
+     … +14 lines (ctrl+o to expand)
+  ⎿  Updated Cargo.lock +1
+      921   "anyhow",
+      922   "clap",
+      923   "csv",
+      924 + "libc",                                                      
+      925   "metrics",
+      926   "metrics-exporter-prometheus",
+      927   "metrics-process",
+  ⎿  Updated Cargo.toml +3
+      19  [dev-dependencies]
+      20  proptest = "1.12.0"
+      21  test-strategy = "0.4.5"
+      22 +                                                               
+      23 +[target."cfg(unix)".dependencies]                              
+      24 +libc = "0.2.191"                                               
+
+⏺ Now the typed rejection in the processor:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Bash(grep -n "^#\[cfg(test)\]" src/processor.rs && cat >
+      /private/tmp/claude-501/[REDACTED]…)
+  ⎿  149:#[cfg(test)]
+  ⎿  Updated src/processor.rs +67 -31
+       1  use std::collections::{HashMap, hash_map::Entry as Slot};
+       2 
+       3 -use anyhow::anyhow;                                            
+       4 -                                                               
+       3  use crate::{
+       4      account::Account,
+       5      event::Event,
+       6      types::{ClientId, DisputeType, Entry, EntryType, TxId},
+       7  };
+       8 
+       9 +/// Why an event was rejected. Rejected events leave every acco
+         +unt untouched.                                                 
+      10 +///                                                            
+      11 +/// The transaction id and client aren't repeated here: whoever
+         + reports the                                                   
+      12 +/// rejection already has the event, so it logs them as separat
+         +e fields.                                                      
+      13 +#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)] 
+      14 +pub enum Rejection {                                           
+      15 +    #[error("transaction id is already in use")]               
+      16 +    DuplicateId,                                               
+      17 +    #[error("account is locked")]                              
+      18 +    AccountLocked,                                             
+      19 +    #[error("insufficient available funds")]                   
+      20 +    InsufficientFunds,                                         
+      21 +    #[error("referenced transaction does not exist")]          
+      22 +    UnknownTx,                                                 
+      23 +    #[error("referenced transaction belongs to client {owner}")
+         +]                                                              
+      24 +    ForeignTx { owner: ClientId },                             
+      25 +    #[error("referenced transaction was rejected and cannot be 
+         +disputed")]                                                    
+      26 +    RejectedTx,                                                
+      27 +    #[error("transaction is already disputed or was settled")] 
+      28 +    AlreadyDisputed,                                           
+      29 +    #[error("transaction is not under dispute")]               
+      30 +    NotDisputed,                                               
+      31 +}                                                              
+      32 +                                                               
+      33 +impl Rejection {                                               
+      34 +    /// Short, fixed label for metrics (`reason="..."`): bounde
+         +d cardinality,                                                 
+      35 +    /// unlike the message, which may carry a client id.       
+      36 +    pub fn label(self) -> &'static str {                       
+      37 +        match self {                                           
+      38 +            Rejection::DuplicateId => "duplicate_id",          
+     … +124 lines (ctrl+o to expand)
+
+⏺ Now Event helpers for kind/id/client:
+
+⏺ Bash(cat >> src/event.rs <<'EOF'…)
+  ⎿  use crate::{
+         transaction::{Tx, TxType},
+         types::{ClientId, Dispute, DisputeType, Entry, EntryType, TxId},
+     };
+  ⎿  Updated src/event.rs +75 -1
+      1  use crate::{
+      2      transaction::{Tx, TxType},
+      3 -    types::{Dispute, DisputeType, Entry, EntryType},            
+      3 +    types::{ClientId, Dispute, DisputeType, Entry, EntryType, Tx
+        +Id},                                                            
+      4  };
+      5 
+      6  #[derive(Clone, Debug)]
+     ...
+       42          }
+       43      }
+       44  }
+       45 +                                                              
+       46 +/// The five event types, flattened, for logs and metric label
+          +s.                                                            
+       47 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]                  
+       48 +pub enum EventKind {                                          
+       49 +    Deposit,                                                  
+       50 +    Withdrawal,                                               
+       51 +    Dispute,                                                  
+       52 +    Resolve,                                                  
+       53 +    Chargeback,                                               
+       54 +}                                                             
+       55 +                                                              
+       56 +impl EventKind {                                              
+       57 +    pub const ALL: [EventKind; 5] = [                         
+       58 +        EventKind::Deposit,                                   
+       59 +        EventKind::Withdrawal,                                
+       60 +        EventKind::Dispute,                                   
+       61 +        EventKind::Resolve,                                   
+       62 +        EventKind::Chargeback,                                
+       63 +    ];                                                        
+       64 +                                                              
+       65 +    pub fn as_str(self) -> &'static str {                     
+       66 +        match self {                                          
+       67 +            EventKind::Deposit => "deposit",                  
+       68 +            EventKind::Withdrawal => "withdrawal",            
+       69 +            EventKind::Dispute => "dispute",                  
+       70 +            EventKind::Resolve => "resolve",                  
+       71 +            EventKind::Chargeback => "chargeback",            
+       72 +        }                                                     
+       73 +    }                                                         
+       74 +                                                              
+     … +44 lines (ctrl+o to expand)
+
+⏺ Write(src/telemetry.rs)
+  ⎿  Wrote 340 lines to src/telemetry.rs
+       1 //! Logs and metrics.
+       2 //!
+       3 //! **Logs** go to stderr through `tracing` (stdout carries the 
+         accounts
+       4 //! CSV). The filter comes from `RUST_LOG` and defaults to `warn
+         `, e.g.
+       5 //! `RUST_LOG=debug` or `RUST_LOG=payment_engine=trace`. Levels:
+       6 //!
+       7 //! - WARN: a skipped transaction (rejected, or a malformed reco
+         rd), with
+     … +333 lines (ctrl+o to expand)
+
+⏺ Simplifying: rejections get counted directly at the rejection site (it's the
+  rare path), so the reasons list in Tally isn't needed.
+
+⏺ Bash(python3 - <<'EOF'
+      p='src/telemetry.rs'…)
+  ⎿  Updated src/telemetry.rs +11 -14
+      18  //!
+      19  //! Hot path: workers don't touch shared counters per event. Ea
+          ch one counts
+      20  //! a batch in a plain local [`Tally`] and adds it to pre-regis
+          tered counter
+      21 -//! handles once per batch ([`WorkerMetrics::record`]). Rejecti
+         -ons are counted                                                
+      22 -//! as they happen: they're the exception, and already pay for 
+         -a WARN line.                                                   
+      21 +//! handles once per batch ([`WorkerMetrics::record`]). Rejecti
+         +on reasons are                                                 
+      22 +//! counted as they happen: they're the exception, and already 
+         +pay for a WARN                                                 
+      23 +//! line.                                                      
+      24 
+      25  use std::{
+      26      net::SocketAddr,
+     ...
+      227      }
+      228  }
+      229 
+      229 -/// Counts one rejection (only for the router: workers count t
+          -heirs per                                                     
+      230 -/// batch, through [`Tally`]).                                
+      230 +/// Counts one rejection by reason. A router rejection also co
+          +unts towards                                                  
+      231 +/// [`EVENTS`] here; a worker's is in its batch [`Tally`] inst
+          +ead.                                                          
+      232  pub fn record_rejection(kind: EventKind, reason: Rejection, st
+           age: Stage) {
+      232 -    counter!(EVENTS, "family" => kind.family(), "kind" => kind
+          -.as_str(), "outcome" => "rejected")                           
+      233 -        .increment(1);                                        
+      233 +    if let Stage::Router = stage {                            
+      234 +        counter!(EVENTS, "family" => kind.family(), "kind" => 
+          +kind.as_str(), "outcome" => "rejected")                       
+      235 +            .increment(1);                                    
+      236 +    }                                                         
+      237      counter!(REJECTIONS, "kind" => kind.as_str(), "reason" =>
+           reason.label(), "stage" => stage.as_str())
+      238          .increment(1);
+      239  }
+     ...
+      248  pub struct Tally {
+      249      applied: [u64; 5],
+      250      rejected: [u64; 5],
+      248 -    /// Rare enough to keep as a list; counted by label when r
+          -ecorded.                                                      
+      249 -    reasons: Vec<(EventKind, Rejection)>,                     
+      251  }
+      252 
+      253  impl Tally {
+     ...
+      255          self.applied[kind.index()] += 1;
+      256      }
+      257 
+      257 -    pub fn rejected(&mut self, kind: EventKind, reason: Reject
+          -ion) {                                                        
+     … +17 lines (ctrl+o to expand)
+  ⎿  Found 15 new diagnostic issues in 2 files (ctrl+o to expand)
+
+⏺ Now wiring it into the engine:
+
+⏺ Bash(python3 - <<'EOF'
+      p='src/engine.rs'…)
+  ⎿  1:mod account;
+     2:mod engine;
+     3:mod event;
+     … +6 lines (ctrl+o to expand)
+  ⎿  Updated src/engine.rs +88 -32
+      42      time::Duration,
+      43  };
+      44 
+      45 -use anyhow::{anyhow, bail};                                    
+      45 +use anyhow::anyhow;                                            
+      46 +use metrics::Gauge;                                            
+      47  use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
+      48 +use tracing::{debug, trace, warn};                             
+      49 
+      50  use crate::{
+      51      event::Event,
+      50 -    processor::EventProcessor,                                 
+      52 +    processor::{EventProcessor, Rejection},                    
+      53      source::TxSource,
+      54 +    telemetry::{self, Flush, FlushMetrics, Stage, Tally, Worker
+         +Metrics},                                                      
+      55      types::{ClientId, TxId},
+      56  };
+      57 
+     ...
+      83      queue: mpsc::Sender<Vec<Event>>,
+      84      /// Events routed to this shard but not yet sent.
+      85      pending: Vec<Event>,
+      86 +    /// Batches waiting in `queue`, updated on every send.     
+      87 +    queue_depth: Gauge,                                        
+      88  }
+      89 
+      90  impl Shard {
+      86 -    async fn flush(&mut self, batch_size: usize) -> anyhow::Res
+         -ult<()> {                                                      
+      91 +    async fn flush(                                            
+      92 +        &mut self,                                             
+      93 +        batch_size: usize,                                     
+      94 +        trigger: Flush,                                        
+      95 +        flushes: &FlushMetrics,                                
+      96 +    ) -> anyhow::Result<()> {                                  
+      97          if self.pending.is_empty() {
+      98              return Ok(());
+      99          }
+     ...
+      101          self.queue
+      102              .send(batch)
+      103              .await
+       94 -            .map_err(|_| anyhow!("worker stopped unexpectedly"
+          -))                                                            
+     … +196 lines (ctrl+o to expand)
+
+⏺ Now main.rs: CLI flags, logging init, metrics install, and run summary.
+
+⏺ Bash(python3 - <<'EOF'
+      p='src/main.rs'…)
+  ⎿  error[E0282]: type annotations needed
+        --> src/main.rs:108:9
+         |
+     … +8 lines (ctrl+o to expand)
+  ⎿  Updated src/main.rs +34 -1
+       4  mod export;
+       5  mod processor;
+       6  mod source;
+       7 +mod telemetry;                                                 
+       8  mod threads;
+       9  mod transaction;
+      10  mod types;
+      11 
+      11 -use std::path::PathBuf;                                        
+      12 +use std::{net::SocketAddr, path::PathBuf, time::Instant};      
+      13 
+      14  use clap::{Parser, ValueEnum};
+      15 
+     ...
+      45      /// available CPUs, or to the CPUs `--workers` leaves.
+      46      #[arg(long)]
+      47      parsers: Option<usize>,
+      48 +                                                               
+      49 +    /// Serve Prometheus metrics at `http://ADDR/metrics` while
+         + running,                                                      
+      50 +    /// e.g. `127.0.0.1:9000`.                                 
+      51 +    #[arg(long, value_name = "ADDR")]                          
+      52 +    metrics_addr: Option<SocketAddr>,                          
+      53 +                                                               
+      54 +    /// Print all metrics to stderr, in the Prometheus text for
+         +mat, when the                                                  
+      55 +    /// run ends.                                              
+      56 +    #[arg(long)]                                               
+      57 +    metrics_dump: bool,                                        
+      58  }
+      59 
+      60  #[derive(Clone, Copy, ValueEnum)]
+     ...
+      72  #[tokio::main]
+      73  async fn main() -> anyhow::Result<()> {
+      74      let cli = Cli::parse();
+      75 +    telemetry::init_logging();                                 
+      76 +    // Installed before anything registers a metric: handles ta
+         +ken earlier                                                    
+      77 +    // would stay no-ops.                                      
+      78 +    let metrics = (cli.metrics_addr.is_some() || cli.metrics_du
+         +mp)                                                            
+      79 +        .then(|| telemetry::Metrics::install(cli.metrics_addr))
+      80 +        .transpose()?;                                         
+      81 +    let started = Instant::now();                              
+      82 +                                                               
+     … +26 lines (ctrl+o to expand)
+
+⏺ Bash(sed -i '' 's/    let accounts = processors.iter().flat_map(|p|
+      p.accounts()).collect();/    let accounts: Vec<_> =
+      processors.iter().flat_map(|p| p.accounts()).…)
+  ⎿  test source::csv::tests::bad_rows_are_errors_but_stream_continues ...
+     ok
+     test source::csv::tests::errors_report_their_line_across_blocks ... ok
+     … +2 lines (ctrl+o to expand)
+  ⎿  Updated src/main.rs +1 -1
+      105      // Each client lives in exactly one shard, so the shards' 
+           accounts
+      106      // together are every account, once.
+      107      let processors = engine.finish().await?;
+      108 -    let accounts = processors.iter().flat_map(|p| p.accounts()
+          -).collect();                                                  
+      108 +    let accounts: Vec<_> = processors.iter().flat_map(|p| p.ac
+          +counts()).collect();                                          
+      109 
+      110      // Like `TxSource`, `AccountExport` isn't object-safe, so 
+           each export kind
+      111      // is matched here rather than boxed.
+
+⏺ Clean build, all 52 tests pass. Now running it end-to-end:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Output CSV matches the expected file numerically, so the e2e test passes. Next
+  I'm fixing ANSI colour codes leaking into non-TTY stderr and checking the
+  thread and CPU gauges at the end of the dump. · summary
+
+  Ran 1 shell command · 1 failed (ctrl+o to expand)
+
+⏺ Thread count (12) and CPU utilization gauges work. Fixing ANSI for non-TTY
+  stderr, then benchmarking against HEAD to confirm the hot path didn't regress.
+⏺ Bash(python3 - <<'EOF'
+      p='src/telemetry.rs'…)
+  ⎿  /private/tmp/claude-501/[REDACTED]/97bdc86e-b245-41
+     57-84e3-84cc78172cd8/scratchpad/base/target/release/payment-engine
+     … +6 lines (ctrl+o to expand)
+  ⎿  Updated src/telemetry.rs +2
+      23  //! line.
+      24 
+      25  use std::{
+      26 +    io::IsTerminal,                                            
+      27      net::SocketAddr,
+      28      sync::{Arc, Mutex},
+      29      time::{Duration, Instant},
+     ...
+      54      let filter = EnvFilter::try_from_default_env().unwrap_or_el
+          se(|_| EnvFilter::new("warn"));
+      55      tracing_subscriber::fmt()
+      56          .with_writer(std::io::stderr)
+      57 +        .with_ansi(std::io::stderr().is_terminal())            
+      58          .with_env_filter(filter)
+      59          .init();
+      60  }
+  ⎿  (timeout 6m 40s)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The third timing is bogus (zsh didn't word-split the command); rerunning that
+  one properly:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Metrics-on costs ~200ms on this run — more than expected. Checking whether
+  it's a fixed startup/shutdown cost or per-event:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Fixed ~200ms overhead at startup/shutdown, not per-event. Pinpointing which
+  call:
+
+⏺ Bash(cp src/telemetry.rs
+      /private/tmp/claude-501/[REDACTED]/97bdc86e-b245-41…)
+  ⎿  PROFILE install 200.196ms
+     PROFILE describe 65.75µs
+     PROFILE sampler new 6.917µs
+     … +2 lines (ctrl+o to expand)
+  ⎿  Updated src/telemetry.rs +11 -2
+      84                  tracing::info!(%addr, "serving metrics at /metr
+          ics");
+      85                  handle
+      86              }
+      87 -            None => PrometheusBuilder::new().install_recorder()
+         -?,                                                             
+      87 +            None => { let t=Instant::now(); let h=PrometheusBui
+         +lder::new().install_recorder()?; eprintln!("PROFILE install {:?
+         +}", t.elapsed()); h },                                         
+      88          };
+      89 +        let t=Instant::now();                                  
+      90          describe();
+      91 +        eprintln!("PROFILE describe {:?}", t.elapsed());       
+      92 
+      93          // The recorder keeps idle histograms trimmed only if a
+          sked to.
+      94          let upkeep = handle.clone();
+     ...
+      100              }
+      101          });
+      102 
+      103 +        let t=Instant::now();                                 
+      104          let sampler = Arc::new(Mutex::new(ProcessSampler::new(
+           )));
+      105 +        eprintln!("PROFILE sampler new {:?}", t.elapsed());   
+      106          let periodic = sampler.clone();
+      107          tokio::spawn(async move {
+      108              let mut every = tokio::time::interval(SAMPLE_EVERY
+           );
+     ...
+      117      /// Takes a last process sample and renders everything in 
+           the Prometheus
+      118      /// text format.
+      119      pub fn render(&self) -> String {
+      120 +        let t=Instant::now();                                 
+      121          self.sampler.lock().unwrap().sample();
+      117 -        self.handle.render()                                  
+      122 +        eprintln!("PROFILE sample {:?}", t.elapsed());        
+      123 +        let t=Instant::now();                                 
+      124 +        let r = self.handle.render();                         
+      125 +        eprintln!("PROFILE render {:?}", t.elapsed());        
+      126 +        r                                                     
+      127      }
+      128  }
+      129 
+
+⏺ install_recorder alone takes 200ms. Likely the quanta clock calibration —
+  checking:
+
+⏺ Bash(cp /private/tmp/claude-501/[REDACTED]/97bdc86e-b245-4157-8
+      4e3-84cc78172…)
+  ⎿  metrics-exporter-prometheus-0.18.3
+     quanta-0.12.6
+     /[REDACTED]/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/
+     … +51 lines (ctrl+o to expand)
+  ⎿  Updated src/telemetry.rs +2 -11
+      84                  tracing::info!(%addr, "serving metrics at /metr
+          ics");
+      85                  handle
+      86              }
+      87 -            None => { let t=Instant::now(); let h=PrometheusBui
+         -lder::new().install_recorder()?; eprintln!("PROFILE install {:?
+         -}", t.elapsed()); h },                                         
+      87 +            None => PrometheusBuilder::new().install_recorder()
+         +?,                                                             
+      88          };
+      89 -        let t=Instant::now();                                  
+      89          describe();
+      91 -        eprintln!("PROFILE describe {:?}", t.elapsed());       
+      90 
+      91          // The recorder keeps idle histograms trimmed only if a
+          sked to.
+      92          let upkeep = handle.clone();
+     ...
+       98              }
+       99          });
+      100 
+      103 -        let t=Instant::now();                                 
+      101          let sampler = Arc::new(Mutex::new(ProcessSampler::new(
+           )));
+      105 -        eprintln!("PROFILE sampler new {:?}", t.elapsed());   
+      102          let periodic = sampler.clone();
+      103          tokio::spawn(async move {
+      104              let mut every = tokio::time::interval(SAMPLE_EVERY
+           );
+     ...
+      113      /// Takes a last process sample and renders everything in 
+           the Prometheus
+      114      /// text format.
+      115      pub fn render(&self) -> String {
+      120 -        let t=Instant::now();                                 
+      116          self.sampler.lock().unwrap().sample();
+      122 -        eprintln!("PROFILE sample {:?}", t.elapsed());        
+      123 -        let t=Instant::now();                                 
+      124 -        let r = self.handle.render();                         
+      125 -        eprintln!("PROFILE render {:?}", t.elapsed());        
+      126 -        r                                                     
+      117 +        self.handle.render()                                  
+      118      }
+      119  }
+      120 
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ The startup calibration in quanta takes up to 200ms and has no public opt-out,
+  though it only applies when metrics are on and per-event overhead is
+  negligible. I'm documenting that and wrapping up. · summary
+
+⏺ Bash(python3 - <<'EOF'
+      p='src/telemetry.rs'…)
+  ⎿  test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtere
+     d out; finished in 0.81s
+      M Cargo.lock
+     … +7 lines (ctrl+o to expand)
+  ⎿  Updated src/telemetry.rs +5 -4
+      14  //! **Metrics** go through the `metrics` facade to a Prometheus
+           recorder, which
+      15  //! is only installed when asked for (`--metrics-addr` serves `
+          /metrics` over
+      16  //! HTTP, `--metrics-dump` prints them to stderr at exit). With
+          out it every
+      17 -//! metric call is a no-op.                                    
+      17 +//! metric call is a no-op. Installing it costs a one-time ~200
+         +ms at startup                                                  
+      18 +//! (the exporter's `quanta` clock calibrates itself), which is
+         + why it's                                                      
+      19 +//! opt-in rather than always on for short batch runs.         
+      20  //!
+      21  //! Hot path: workers don't touch shared counters per event. Ea
+          ch one counts
+      22  //! a batch in a plain local [`Tally`] and adds it to pre-regis
+          tered counter
+     ...
+      73      pub fn install(addr: Option<SocketAddr>) -> anyhow::Result<
+          Self> {
+      74          let handle = match addr {
+      75              Some(addr) => {
+      74 -                let (recorder, exporter) = PrometheusBuilder::n
+         -ew()                                                           
+      75 -                    .with_http_listener(addr)                  
+      76 -                    .build()?;                                 
+      76 +                let (recorder, exporter) =                     
+      77 +                    PrometheusBuilder::new().with_http_listener
+         +(addr).build()?;                                               
+      78                  let handle = recorder.handle();
+      79                  metrics::set_global_recorder(recorder)?;
+      80                  tokio::spawn(async move {
+  ⎿  (timeout 5m)
+
+⏺ Clippy is clean and all 52 tests pass. One last check, that the HTTP endpoint
+  serves while a run is still going (I used a FIFO so the input stays open):
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Logs and metrics are both in. All 52 tests pass, clippy is clean, and the
+  accounts output hasn't changed. I haven't committed anything.
+
+  Logs
+
+  I used tracing for logging. Output goes to stderr, because stdout carries the
+  CSV. The level is set with RUST_LOG and defaults to warn.
+
+  - WARN: every skipped transaction, with tx, client, kind and reason as
+    separate fields. Worker lines also carry worker=N. Malformed records get
+    their own warning with the line number:
+  WARN worker{worker=1}: skipping rejected transaction tx=80 client=26 
+  kind="withdrawal" reason=insufficient available funds
+  - INFO: one line at start (thread split, input) and one at the end (account
+    count, elapsed time).
+  - DEBUG: timed flushes when the source goes quiet, and each worker's final
+    size.
+  - TRACE: one line per applied event. This is the only logging on the hot path,
+    and it costs almost nothing while switched off.
+
+  To get the reason as a field, the processor now returns a typed Rejection enum
+  instead of anyhow strings. The router uses it too. No test depended on the
+  old message text.
+
+  Metrics
+
+  I used the metrics crate with a Prometheus exporter. It's opt-in:
+  - --metrics-addr 127.0.0.1:9000 serves /metrics while the run is going.
+  - --metrics-dump prints all metrics to stderr when the run ends.
+
+  Without either flag, every metric call does nothing.
+
+  What you asked for:
+  - payment_engine_events_total{family, kind, outcome}: one counter per entry
+    type (deposit, withdrawal) and dispute type (dispute, resolve, chargeback),
+    split into applied and rejected.
+  - process_cpu_utilization: a gauge of how many CPU cores are busy on average,
+    sampled every second. I derive it myself because the process-metrics crate
+    only gives a running total of CPU seconds.
+  - process_threads, plus memory and file descriptors, from the metrics-process
+    crate.
+
+  Extras, and why they're useful:
+  - payment_engine_rejections_total{kind, reason, stage}: shows why transactions
+    fail, and whether the router or a worker rejected them. On the sample file,
+    foreign-client disputes all show up at the router stage, which the logs
+    alone wouldn't summarise.
+  - payment_engine_malformed_records_total: separates bad input from
+    business-rule rejections.
+  - payment_engine_tracked_transactions{worker}: every deposit and withdrawal is
+    kept forever so it can be disputed later. This is what makes memory grow
+    without limit, so it's the one to watch.
+  - payment_engine_worker_events_total{worker} and
+    payment_engine_accounts{worker}: show whether the client % N sharding
+    spreads load evenly.
+  - payment_engine_worker_queue_batches{worker}: how many batches are waiting
+    for each worker. If it sits near 16 (the queue's limit), the workers are the
+    bottleneck; near 0, parsing is.
+  - payment_engine_batches_sent_total{trigger=full|idle|finish}: shows whether
+    batches go out full or are forced out by the idle timer. Even on a 5M-row
+    file, 18 batches went out on the timer, which suggests parsing sometimes
+    stalls.
+  - payment_engine_threads_configured{stage}: the thread split you configured,
+    to compare against the actual process_threads.
+
+  Keeping metrics off the hot path: each worker counts a batch in a plain local
+  array, then adds the totals to counters it registered once, so it's a few
+  additions per batch rather than per event. Rejection reasons are counted as
+  they happen, since they're rare and already pay for a log line.
+
+  Cost (5M rows, best of 5)
+
+  ┌───────────────────────┬────────┐
+  │          Run          │  Time  │
+  ├───────────────────────┼────────┤
+  │ Before (HEAD)         │ 0.543s │
+  ├───────────────────────┼────────┤
+  │ After, metrics off    │ 0.533s │
+  ├───────────────────────┼────────┤
+  │ After, --metrics-dump │ 0.736s │
+  └───────────────────────┴────────┘
+
+  The extra ~200ms with metrics on happens once, at startup: the Prometheus
+  exporter's clock calibrates itself, and the library gives no public way to
+  skip that. Per-event overhead is negligible. That startup cost is why metrics
+  are opt-in rather than always on. It's documented in src/telemetry.rs.
+
+  Worth knowing
+
+  - When watching /metrics live, my test showed 0 events after writing 200 lines
+    into a pipe. The CSV reader waits for a full 64KB chunk (or end of input)
+    before parsing anything. That was already the case and is fine for files,
+    but a slow live stream would show stale numbers.
+  - A router "duplicate id" rejection no longer names which client owns the id;
+    it used to be in the message. The client that sent it is still logged. I can
+    add the owner as a field if you want it.
+  - Changed files: Cargo.toml (new dependencies: tracing, tracing-subscriber,
+    metrics, metrics-exporter-prometheus, metrics-process, thiserror, libc),
+    src/main.rs, src/engine.rs, src/processor.rs, src/event.rs, and the new
+    src/telemetry.rs.
+
+✻ Cogitated for 5m 54s · done Saturday 8:46 PM
+
+※ recap: I added logging and metrics to the payment engine: rejection warnings with tx, client, kind and reason, plus event-type counters and CPU and thread gauges. Tests pass and nothing is committed. Next, review the diff and decide whether to commit.

@@ -42,13 +42,16 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{anyhow, bail};
+use anyhow::anyhow;
+use metrics::Gauge;
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
+use tracing::{debug, trace, warn};
 
 use crate::{
     event::Event,
-    processor::EventProcessor,
+    processor::{EventProcessor, Rejection},
     source::TxSource,
+    telemetry::{self, Flush, FlushMetrics, Stage, Tally, WorkerMetrics},
     types::{ClientId, TxId},
 };
 
@@ -80,10 +83,17 @@ struct Shard {
     queue: mpsc::Sender<Vec<Event>>,
     /// Events routed to this shard but not yet sent.
     pending: Vec<Event>,
+    /// Batches waiting in `queue`, updated on every send.
+    queue_depth: Gauge,
 }
 
 impl Shard {
-    async fn flush(&mut self, batch_size: usize) -> anyhow::Result<()> {
+    async fn flush(
+        &mut self,
+        batch_size: usize,
+        trigger: Flush,
+        flushes: &FlushMetrics,
+    ) -> anyhow::Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -91,7 +101,11 @@ impl Shard {
         self.queue
             .send(batch)
             .await
-            .map_err(|_| anyhow!("worker stopped unexpectedly"))
+            .map_err(|_| anyhow!("worker stopped unexpectedly"))?;
+        flushes.record(trigger);
+        self.queue_depth
+            .set((self.queue.max_capacity() - self.queue.capacity()) as f64);
+        Ok(())
     }
 }
 
@@ -107,6 +121,7 @@ pub struct ShardedEngine {
     workers: Vec<JoinHandle<EventProcessor>>,
     /// Which client first used each entry id (see module docs).
     owners: HashMap<TxId, ClientId>,
+    flushes: FlushMetrics,
     /// Events processed by all workers; lets tests see batches arrive.
     #[cfg(test)]
     processed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -119,31 +134,57 @@ impl ShardedEngine {
         #[cfg(test)]
         let processed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (shards, workers) = (0..config.workers.max(1))
-            .map(|_| {
+            .map(|index| {
                 let (queue, mut rx) = mpsc::channel::<Vec<Event>>(CHANNEL_CAPACITY);
                 #[cfg(test)]
                 let processed = processed.clone();
                 // Processing is synchronous, CPU-bound work: run it on a
                 // blocking thread, not on the async executor.
                 let worker = tokio::task::spawn_blocking(move || {
+                    // Every log line from this thread carries `worker=index`.
+                    let _span = tracing::info_span!("worker", worker = index).entered();
+                    let metrics = WorkerMetrics::new(index);
                     let mut processor = EventProcessor::new();
                     while let Some(batch) = rx.blocking_recv() {
                         #[cfg(test)]
                         let count = batch.len();
+                        let mut tally = Tally::default();
                         for event in batch {
-                            if let Err(e) = processor.process(event) {
-                                eprintln!("skipping transaction: {e:#}");
+                            let (kind, tx, client) = (event.kind(), event.id(), event.client());
+                            match processor.process(event) {
+                                Ok(()) => {
+                                    tally.applied(kind);
+                                    trace!(tx, client, kind = kind.as_str(), "applied");
+                                }
+                                Err(reason) => {
+                                    tally.rejected(kind);
+                                    telemetry::record_rejection(kind, reason, Stage::Worker);
+                                    warn!(
+                                        tx,
+                                        client,
+                                        kind = kind.as_str(),
+                                        %reason,
+                                        "skipping rejected transaction"
+                                    );
+                                }
                             }
                         }
+                        metrics.record(&tally, &processor);
                         #[cfg(test)]
                         processed.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
                     }
+                    debug!(
+                        accounts = processor.account_count(),
+                        tracked_txs = processor.entry_count(),
+                        "worker done"
+                    );
                     processor
                 });
                 (
                     Shard {
                         queue,
                         pending: Vec::with_capacity(batch_size),
+                        queue_depth: telemetry::queue_gauge(index),
                     },
                     worker,
                 )
@@ -156,26 +197,42 @@ impl ShardedEngine {
             oldest_pending: None,
             workers,
             owners: HashMap::new(),
+            flushes: FlushMetrics::new(),
             #[cfg(test)]
             processed,
         }
     }
 
     /// Feeds every transaction from `source` to the workers. A bad record or
-    /// a rejected transaction doesn't stop the run: it's reported on stderr
-    /// (stdout is reserved for the accounts output). Fails only if a worker
-    /// stops.
+    /// a rejected transaction doesn't stop the run: it's logged as a warning
+    /// (on stderr; stdout is reserved for the accounts output). Fails only if
+    /// a worker stops.
     pub async fn run(&mut self, mut source: impl TxSource) -> anyhow::Result<()> {
         loop {
             let Some(tx) = self.next_or_flush(pin!(source.next())).await? else {
                 return Ok(());
             };
-            let routed = tx
-                .map(Event::from)
-                .and_then(|event| Ok((self.route(&event)?, event)));
-            match routed {
-                Ok((shard, event)) => self.push(shard, event).await?,
-                Err(e) => eprintln!("skipping transaction: {e:#}"),
+            let event = match tx {
+                Ok(tx) => Event::from(tx),
+                Err(e) => {
+                    telemetry::record_malformed();
+                    warn!(reason = format!("{e:#}"), "skipping malformed record");
+                    continue;
+                }
+            };
+            match self.route(&event) {
+                Ok(shard) => self.push(shard, event).await?,
+                Err(reason) => {
+                    let kind = event.kind();
+                    telemetry::record_rejection(kind, reason, Stage::Router);
+                    warn!(
+                        tx = event.id(),
+                        client = event.client(),
+                        kind = kind.as_str(),
+                        %reason,
+                        "skipping rejected transaction"
+                    );
+                }
             }
         }
     }
@@ -198,7 +255,10 @@ impl ShardedEngine {
             tokio::select! {
                 biased;
                 value = next.as_mut() => return Ok(value),
-                _ = tokio::time::sleep_until(since + self.flush_after) => self.flush_all().await?,
+                _ = tokio::time::sleep_until(since + self.flush_after) => {
+                    debug!("source idle, sending partial batches");
+                    self.flush_all(Flush::Idle).await?
+                }
             }
         }
         Ok(next.await)
@@ -216,15 +276,13 @@ impl ShardedEngine {
     }
 
     /// Picks the shard for `event`, applying the cross-client id rule.
-    fn route(&mut self, event: &Event) -> anyhow::Result<usize> {
+    fn route(&mut self, event: &Event) -> Result<usize, Rejection> {
         let client = match event {
             Event::Entry(entry) => {
                 match self.owners.entry(entry.id) {
-                    Slot::Occupied(owner) if *owner.get() != entry.client => bail!(
-                        "Transaction already exists with id {} (client {})",
-                        entry.id,
-                        owner.get()
-                    ),
+                    Slot::Occupied(owner) if *owner.get() != entry.client => {
+                        return Err(Rejection::DuplicateId);
+                    }
                     Slot::Occupied(_) => {}
                     Slot::Vacant(slot) => {
                         slot.insert(entry.client);
@@ -239,11 +297,7 @@ impl ShardedEngine {
                 if let Some(&owner) = self.owners.get(&dispute.id)
                     && owner != dispute.client
                 {
-                    bail!(
-                        "Client {} cannot dispute client's {} entry",
-                        dispute.client,
-                        owner
-                    );
+                    return Err(Rejection::ForeignTx { owner });
                 }
                 dispute.client
             }
@@ -257,15 +311,17 @@ impl ShardedEngine {
         let shard = &mut self.shards[shard];
         shard.pending.push(event);
         if shard.pending.len() >= self.batch_size {
-            shard.flush(self.batch_size).await?;
+            shard
+                .flush(self.batch_size, Flush::Full, &self.flushes)
+                .await?;
         }
         Ok(())
     }
 
     /// Sends every partial batch.
-    async fn flush_all(&mut self) -> anyhow::Result<()> {
+    async fn flush_all(&mut self, trigger: Flush) -> anyhow::Result<()> {
         for shard in &mut self.shards {
-            shard.flush(self.batch_size).await?;
+            shard.flush(self.batch_size, trigger, &self.flushes).await?;
         }
         self.oldest_pending = None;
         Ok(())
@@ -275,7 +331,7 @@ impl ShardedEngine {
     /// drain its queue, and returns their processors. Clients are split across
     /// them, so no client appears in more than one.
     pub async fn finish(mut self) -> anyhow::Result<Vec<EventProcessor>> {
-        self.flush_all().await?;
+        self.flush_all(Flush::Finish).await?;
         drop(self.shards);
         let mut processors = Vec::with_capacity(self.workers.len());
         for worker in self.workers {
