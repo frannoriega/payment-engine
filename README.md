@@ -231,7 +231,7 @@ entries.
 ## Testing
 
 ```sh
-cargo test              # unit, property and integration tests (55 tests)
+cargo test              # unit, property and integration tests (62 tests)
 scripts/e2e.sh          # real binary vs samples/transactions.expected.csv
 scripts/bench.sh        # throughput sweep over worker/parser splits
 ```
