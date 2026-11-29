@@ -528,7 +528,7 @@ mod tests {
                     txs.push(tx);
                 }
                 let txs = summary(txs);
-                assert_eq!(txs.len(), 1000);
+                assert_eq!(txs.len(), 1003);
                 match &reference {
                     None => reference = Some(txs),
                     Some(r) => assert_eq!(&txs, r, "{parsers} parsers, block size {block_size}"),

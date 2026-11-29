@@ -4,7 +4,10 @@
 //! to four decimal places only here, on the way out. Rounding is banker's
 //! rounding: an exact half goes to the even digit (0.00005 -> 0.0000,
 //! 0.00015 -> 0.0002), so halves don't bias totals up across many accounts.
-//! `total` is rounded from the exact sum, not summed from the rounded parts.
+//! `total` is the sum of the *rounded* `available` and `held`, so the printed
+//! row always satisfies `total == available + held` exactly. Rounding the
+//! exact sum instead can drift by one unit in the last place (e.g. 1.00004 +
+//! 1.00004 prints as `1,1,2.0001`).
 
 use std::io::Write;
 
@@ -44,8 +47,12 @@ impl<W: Write> AccountExport for CsvExport<W> {
 /// Decimal places in the output.
 const DECIMALS: u32 = 4;
 
+fn round(value: Decimal) -> Decimal {
+    value.round_dp_with_strategy(DECIMALS, RoundingStrategy::MidpointNearestEven)
+}
+
 fn amount(value: Decimal) -> String {
-    let rounded = value.round_dp_with_strategy(DECIMALS, RoundingStrategy::MidpointNearestEven);
+    let rounded = round(value);
     // Rounding has already happened, so the precision only pads with zeros.
     // I've added some trimming so the values are better for human readability
     format!("{rounded:.prec$}", prec = DECIMALS as usize)
@@ -62,13 +69,17 @@ fn write_accounts(
     let accounts: Vec<Account> = accounts.into_iter().collect();
     writeln!(out, "client,available,held,total,locked")?;
     for a in accounts {
+        let available = round(a.available);
+        let held = round(a.held);
+        // Sum of two 4dp values is exact at 4dp: no further rounding, no drift.
+        let total = available + held;
         writeln!(
             out,
             "{},{},{},{},{}",
             a.client,
-            amount(a.available),
-            amount(a.held),
-            amount(a.available + a.held),
+            amount(available),
+            amount(held),
+            amount(total),
             a.locked
         )?;
     }
@@ -128,10 +139,28 @@ mod tests {
     }
 
     #[test]
-    fn total_is_rounded_from_the_exact_sum() {
-        // 0.00004 + 0.00004 = 0.00008 -> 0.0001, though each part rounds to 0.
-        let out = render(vec![account(1, "0.00004", "0.00004", false)]);
-        assert_eq!(out.lines().nth(1), Some("1,0,0,0.0001,false"));
+    fn total_is_exactly_available_plus_held() {
+        // Exact sum 2.00008 would round to 2.0001, while each part rounds to
+        // 1: the printed total must be 2, matching the printed parts.
+        let out = render(vec![
+            account(1, "1.00004", "1.00004", false),
+            account(2, "0.00004", "0.00004", false),
+            account(3, "0.00005", "0.00015", false),
+            account(4, "1.00006", "-0.00006", false),
+        ]);
+        let rows: Vec<&str> = out.lines().skip(1).collect();
+        assert_eq!(
+            rows,
+            [
+                "1,1,1,2,false",
+                "2,0,0,0,false",
+                "3,0,0.0002,0.0002,false",
+                "4,1.0001,-0.0001,1,false",
+            ]
+        );
+        for (client, available, held, total, _) in parse_rows(&out) {
+            assert_eq!(available + held, total, "drift for client {client}");
+        }
     }
 
     /// One output row, with amounts parsed so `1.5` and `1.5000` compare equal.
@@ -182,6 +211,9 @@ mod tests {
             );
         }
         assert_eq!(parse_rows(&output), parse_rows(&expected));
+        for (client, available, held, total, _) in parse_rows(&output) {
+            assert_eq!(available + held, total, "output drifts for client {client}");
+        }
         for line in output.lines().skip(1) {
             for field in line.split(',').skip(1).take(3) {
                 if let Some(digits) = field.split('.').nth(1).map(str::len) {
