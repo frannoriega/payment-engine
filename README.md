@@ -96,8 +96,10 @@ Log verbosity comes from `RUST_LOG` (default `warn`), for example
 - **Transaction ids are globally unique.** A deposit or withdrawal that reuses
   an id is rejected, whether the earlier use was by the same client or a
   different one.
-- **A withdrawal refused for insufficient funds still uses up its id.** It
-  can't be disputed, because it never moved money.
+- **A rejected deposit or withdrawal still uses up its id** (refused for
+  insufficient funds, on a locked account, or for overflow). It can't be
+  disputed, because it never moved money. Only events that fail outright
+  (malformed records, reused ids) leave no trace.
 - **Withdrawals can't exceed `available`.** Held funds can't be withdrawn.
 - **Disputes can push `available` below zero** if the funds were already
   spent. A chargeback can then leave the client in debt.

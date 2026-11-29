@@ -15,12 +15,11 @@
 //! entry id and rejects reuse by any other client before routing. Reuse by the
 //! *same* client is still caught by that client's shard, in order.
 //!
-//! One difference from a single sequential processor: an entry rejected on a
-//! locked account still claims its id here, so another client can't take
-//! that id later. That only matters for input that already breaks the
-//! "ids are globally unique" guarantee.
+//! An entry the worker later rejects (locked account, insufficient funds)
+//! still claims its id here, just as the worker records it: rejected isn't
+//! failed. Only an entry the router itself rejects claims nothing.
 //!
-//! For the same reason, a dispute/resolve/chargeback sent by a client other
+//! For the same reason as the id rule, a dispute/resolve/chargeback sent by a client other
 //! than the id's owner is rejected by the router: the claimant's shard doesn't
 //! hold the entry, so it could only answer "does not exist".
 //!
@@ -407,17 +406,11 @@ mod tests {
         balances(&engine.finish().await.unwrap())
     }
 
-    /// Sequential reference: one processor, applying the router's
-    /// cross-client id rule.
+    /// Sequential reference: one plain processor, with no help from the
+    /// router's id rules.
     fn run_sequential(events: Vec<Event>) -> Balances {
         let mut p = EventProcessor::new();
-        let mut owners = HashMap::new();
         for e in events {
-            if let Event::Entry(entry) = &e
-                && *owners.entry(entry.id).or_insert(entry.client) != entry.client
-            {
-                continue;
-            }
             let _ = p.process(e);
         }
         balances([&p])

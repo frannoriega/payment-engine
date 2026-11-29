@@ -104,8 +104,9 @@ enum DisputedState {
     Resolved,
     /// Charged back. Final, and the account is locked.
     Chargedback,
-    /// A withdrawal refused for insufficient funds. It's kept only so its id
-    /// stays used up; it moved no money and can't be disputed.
+    /// An entry refused by a rule (locked account, insufficient funds,
+    /// overflow). It's kept only so its id stays used up; it moved no money
+    /// and can't be disputed.
     Rejected,
 }
 
@@ -125,8 +126,8 @@ struct EntryState {
 pub struct EventProcessor {
     /// Every client this processor has seen, created on first contact.
     accounts: HashMap<ClientId, Account>,
-    /// Every deposit and withdrawal by id, including refused withdrawals
-    /// (so their ids stay used up). Grows with the input.
+    /// Every deposit and withdrawal by id, including rejected ones (so their
+    /// ids stay used up). Grows with the input.
     entries: HashMap<TxId, EntryState>,
 }
 
@@ -156,9 +157,9 @@ impl EventProcessor {
     ///
     /// On `Err`, no balance changes. The exceptions are bookkeeping: the
     /// client's account is created if it's new (so it's still listed with
-    /// zero balances), and a withdrawal refused for insufficient funds is
-    /// remembered so its id stays used up, and so is a deposit refused
-    /// because it would overflow `available`.
+    /// zero balances), and an entry that is rejected (locked account,
+    /// insufficient funds, overflow) is remembered so its id stays used up.
+    /// Only a duplicate id leaves no trace.
     pub fn process(&mut self, event: Event) -> Result<(), Rejection> {
         match event {
             Event::Entry(entry) => {
@@ -171,10 +172,8 @@ impl EventProcessor {
                     .accounts
                     .entry(client)
                     .or_insert_with(|| Account::empty(client));
-                if account.locked {
-                    return Err(Rejection::AccountLocked);
-                }
                 let available = match entry.entry_type {
+                    _ if account.locked => Err(Rejection::AccountLocked),
                     // `total` must fit too, so the export can print it.
                     EntryType::Deposit => (account.available + account.held)
                         .checked_add(entry.amount)
@@ -558,12 +557,13 @@ mod tests {
     }
 
     #[test]
-    fn id_rejected_on_a_locked_account_stays_free_for_others() {
+    fn id_rejected_on_a_locked_account_is_used_up() {
         let mut p = EventProcessor::new();
         accept_all(&mut p, [dep(1, 1, "10"), dispute(1, 1), chargeback(1, 1)]);
-        rejects(&mut p, dep(1, 99, "1"));
-        accept_all(&mut p, [dep(2, 99, "1")]);
-        assert_eq!(balance(&p, 2), bal("1", "0", false));
+        assert_eq!(p.process(dep(1, 99, "1")), Err(Rejection::AccountLocked));
+        assert_eq!(p.process(dep(2, 99, "1")), Err(Rejection::DuplicateId));
+        assert_eq!(p.process(dispute(1, 99)), Err(Rejection::RejectedTx));
+        assert_eq!(balance(&p, 2), Balance::default());
     }
 
     #[test]
@@ -883,7 +883,7 @@ mod tests {
         Ok,
         Disputed,
         Settled,  // resolved or charged back: final
-        Rejected, // withdrawal refused for funds: id used up, not disputable
+        Rejected, // entry refused (locked, funds): id used up, not disputable
     }
 
     struct ModelTx {
@@ -905,12 +905,11 @@ mod tests {
                         return false;
                     }
                     let acc = self.accounts.entry(e.client).or_default();
-                    if acc.locked {
-                        return false;
-                    }
                     match e.entry_type {
-                        EntryType::Deposit => acc.available += e.amount,
-                        EntryType::Withdrawal if e.amount > acc.available => {
+                        _ if acc.locked
+                            || (matches!(e.entry_type, EntryType::Withdrawal)
+                                && e.amount > acc.available) =>
+                        {
                             self.txs.insert(
                                 e.id,
                                 ModelTx {
@@ -921,6 +920,7 @@ mod tests {
                             );
                             return false;
                         }
+                        EntryType::Deposit => acc.available += e.amount,
                         EntryType::Withdrawal => acc.available -= e.amount,
                     }
                     self.txs.insert(

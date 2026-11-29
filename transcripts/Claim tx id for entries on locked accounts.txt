@@ -1,0 +1,283 @@
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Sonnet 5.5 · Claude Pro
+ ▝▝   ▝▝   ~/…/payment-engine
+
+
+❯ /clear                                                                        
+
+❯ I noticed an inconsistency in how we claim ids for txs.                       
+  So, we should only claim when the txs are ok or rejected; and ignore/skip     
+  (not claim) when they fail (malformed, unique invariant violation, etc).      
+  The only case today that doesn't follow that rule is for entries on a locked  
+  account.                                                                      
+  Fix that, and check if that's truly the only case where that happens and      
+  report back                                                                   
+
+  Read 1 file, listed 2 directories, ran 2 shell commands (ctrl+o to expand)
+
+⏺ Reading the processor, engine and journal notes on locked-account id claims;
+  next I'll make the processor claim ids for entries on locked accounts.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The journal entry 0002 says a rejected request still claims its id, and the
+  router follows that, but the processor returns AccountLocked before recording
+  the entry. I'm fixing the processor side next. · summary
+
+⏺ Bash(python3 - <<'EOF'
+      import re…)
+  ⎿  302:    use super::{EventProcessor, Rejection};
+     358:    fn dep(client: ClientId, id: TxId, amount: &str) -> Event {
+     395:    fn rejects(p: &mut EventProcessor, e: Event) {
+     … +2 lines (ctrl+o to expand)
+  ⎿  Updated src/engine.rs +4 -5
+      15  //! entry id and rejects reuse by any other client before routi
+          ng. Reuse by the
+      16  //! *same* client is still caught by that client's shard, in or
+          der.
+      17  //!
+      18 -//! One difference from a single sequential processor: an entry
+         - rejected on a                                                 
+      19 -//! locked account still claims its id here, so another client 
+         -can't take                                                     
+      20 -//! that id later. That only matters for input that already bre
+         -aks the                                                        
+      21 -//! "ids are globally unique" guarantee.                       
+      18 +//! An entry the worker later rejects (locked account, insuffic
+         +ient funds)                                                    
+      19 +//! still claims its id here, just as the worker records it: re
+         +jected isn't                                                   
+      20 +//! failed. Only an entry the router itself rejects claims noth
+         +ing.                                                           
+      21  //!
+      23 -//! For the same reason, a dispute/resolve/chargeback sent by a
+         - client other                                                  
+      22 +//! For the same reason as the id rule, a dispute/resolve/charg
+         +eback sent by a client other                                   
+      23  //! than the id's owner is rejected by the router: the claimant
+          's shard doesn't
+      24  //! hold the entry, so it could only answer "does not exist".
+      25  //!
+  ⎿  Updated src/processor.rs +20 -20
+      104      Resolved,
+      105      /// Charged back. Final, and the account is locked.
+      106      Chargedback,
+      107 -    /// A withdrawal refused for insufficient funds. It's kept
+          - only so its id                                               
+      108 -    /// stays used up; it moved no money and can't be disputed
+          -.                                                             
+      107 +    /// An entry refused by a rule (locked account, insufficie
+          +nt funds,                                                     
+      108 +    /// overflow). It's kept only so its id stays used up; it 
+          +moved no money                                                
+      109 +    /// and can't be disputed.                                
+      110      Rejected,
+      111  }
+      112 
+     ...
+      126  pub struct EventProcessor {
+      127      /// Every client this processor has seen, created on first
+            contact.
+      128      accounts: HashMap<ClientId, Account>,
+      128 -    /// Every deposit and withdrawal by id, including refused 
+          -withdrawals                                                   
+      129 -    /// (so their ids stay used up). Grows with the input.    
+      129 +    /// Every deposit and withdrawal by id, including rejected
+          + ones (so their                                               
+      130 +    /// ids stay used up). Grows with the input.              
+      131      entries: HashMap<TxId, EntryState>,
+      132  }
+      133 
+     ...
+      157      ///
+      158      /// On `Err`, no balance changes. The exceptions are bookk
+           eeping: the
+      159      /// client's account is created if it's new (so it's still
+            listed with
+      159 -    /// zero balances), and a withdrawal refused for insuffici
+          -ent funds is                                                  
+      160 -    /// remembered so its id stays used up, and so is a deposi
+          -t refused                                                     
+      161 -    /// because it would overflow `available`.                
+      160 +    /// zero balances), and an entry that is rejected (locked 
+          +account,                                                      
+      161 +    /// insufficient funds, overflow) is remembered so its id 
+          +stays used up.                                                
+      162 +    /// Only a duplicate id leaves no trace.                  
+      163      pub fn process(&mut self, event: Event) -> Result<(), Reje
+           ction> {
+      164          match event {
+      165              Event::Entry(entry) => {
+     ...
+      172                      .accounts
+      173                      .entry(client)
+      174                      .or_insert_with(|| Account::empty(client))
+           ;
+      174 -                if account.locked {                           
+      175 -                    return Err(Rejection::AccountLocked);     
+      176 -                }                                             
+      175                  let available = match entry.entry_type {
+     … +52 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ I'll use matches! in the test model instead of adding a derive to production
+  code.
+
+⏺ Bash(sed -i '' 's/|| (e.entry_type == EntryType::Withdrawal/||
+      (matches!(e.entry_type, EntryType::Withdrawal)/' src/processor.rs && cargo
+      fmt && cargo test 2>&1 | gr…)
+  ⎿  test result: ok. 62 passed; 0 failed; 0 ignored; 0 measured; 0 filtere
+     d out; finished in 1.10s
+         Checking payment-engine v0.1.0 (/[REDACTED]/
+     … +5 lines (ctrl+o to expand)
+  ⎿  Updated src/processor.rs +1 -1
+      907                      let acc = self.accounts.entry(e.client).or
+           _default();
+      908                      match e.entry_type {
+      909                          _ if acc.locked
+      910 -                            || (e.entry_type == EntryType::Wit
+          -hdrawal                                                       
+      910 +                            || (matches!(e.entry_type, EntryTy
+          +pe::Withdrawal)                                               
+      911                                  && e.amount > acc.available) =
+           >
+      912                          {
+      913                              self.txs.insert(
+
+⏺ Tests and clippy pass. Next I'm checking the engine's sharded-vs-sequential
+  test for any workaround tied to the old difference, and whether the README
+  mentions it.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The sequential reference test was hiding a difference because it copied the
+  router's owner map, so I'm removing that crutch and then checking the README. 
+  · summary
+
+⏺ Bash(python3 - <<'EOF'
+      p='src/engine.rs'…)
+  ⎿  test result: ok. 62 passed; 0 failed; 0 ignored; 0 measured; 0 filtere
+     d out; finished in 0.83s
+     - **Overflow is a rejection, not a crash.** `Decimal` tops out around
+     … +19 lines (ctrl+o to expand)
+  ⎿  Updated src/engine.rs +2 -8
+      406          balances(&engine.finish().await.unwrap())
+      407      }
+      408 
+      409 -    /// Sequential reference: one processor, applying the rout
+          -er's                                                          
+      410 -    /// cross-client id rule.                                 
+      409 +    /// Sequential reference: one plain processor, with no hel
+          +p from the                                                    
+      410 +    /// router's id rules.                                    
+      411      fn run_sequential(events: Vec<Event>) -> Balances {
+      412          let mut p = EventProcessor::new();
+      413 -        let mut owners = HashMap::new();                      
+      413          for e in events {
+      415 -            if let Event::Entry(entry) = &e                   
+      416 -                && *owners.entry(entry.id).or_insert(entry.cli
+          -ent) != entry.client                                          
+      417 -            {                                                 
+      418 -                continue;                                     
+      419 -            }                                                 
+      414              let _ = p.process(e);
+      415          }
+      416          balances([&p])
+
+⏺ Bash(python3 - <<'EOF'
+      p='README.md'…)
+  ⎿      Finished `dev` profile [unoptimized] target(s) in 0.69s
+      README.md        |  6 ++++--
+      src/engine.rs    | 19 ++++++-------------
+     … +2 lines (ctrl+o to expand)
+  ⎿  Updated README.md +4 -2
+       96  - **Transaction ids are globally unique.** A deposit or withdr
+           awal that reuses
+       97    an id is rejected, whether the earlier use was by the same c
+           lient or a
+       98    different one.
+       99 -- **A withdrawal refused for insufficient funds still uses up 
+          -its id.** It                                                  
+      100 -  can't be disputed, because it never moved money.            
+       99 +- **A rejected deposit or withdrawal still uses up its id** (r
+          +efused for                                                    
+      100 +  insufficient funds, on a locked account, or for overflow). I
+          +t can't be                                                    
+      101 +  disputed, because it never moved money. Only events that fai
+          +l outright                                                    
+      102 +  (malformed records, reused ids) leave no trace.             
+      103  - **Withdrawals can't exceed `available`.** Held funds can't b
+           e withdrawn.
+      104  - **Disputes can push `available` below zero** if the funds we
+           re already
+      105    spent. A chargeback can then leave the client in debt.
+
+⏺ I fixed it: an entry on a locked account now uses up its id. You were right
+  that this was the only case breaking the rule. Overflow is the one case to
+  double-check against your intent (see the table). All 62 tests pass, clippy
+  and fmt are clean, and nothing is committed.
+
+  What was wrong: the router in engine.rs already claimed the id for an entry on
+  a locked account. The processor didn't: it returned AccountLocked before
+  recording the entry. So the sharded engine and a single processor treated
+  those ids differently.
+
+  The fix:
+  - src/processor.rs: the locked check moved inside the entry-rejection path, so
+    an entry on a locked account is now stored as Rejected, like an overdraft.
+    The test-only reference model got the same change.
+  - Test: id_rejected_on_a_locked_account_stays_free_for_others is now
+    id_rejected_on_a_locked_account_is_used_up. It checks that another client
+    reusing that id gets DuplicateId, and that disputing it gets RejectedTx.
+  - src/engine.rs: the module docs no longer describe this as a difference from
+    the sequential processor. I also made the sharded_matches_sequential
+    property test stricter. Its sequential side used to copy the router's
+    id-owner map, which is what hid this mismatch. It's now a plain processor,
+    and the two still match.
+  - README.md: the transaction rules now say a rejected deposit or withdrawal
+    uses up its id, and that only malformed records and reused ids leave no
+    trace.
+
+  Every path, checked:
+
+  ┌─────────────────────────────┬────────────────────┬──────────────────────┐
+  │            Case             │     Claims id?     │     Matches rule     │
+  ├─────────────────────────────┼────────────────────┼──────────────────────┤
+  │ Accepted deposit or         │ yes                │ ✓                    │
+  │ withdrawal                  │                    │                      │
+  ├─────────────────────────────┼────────────────────┼──────────────────────┤
+  │ Withdrawal with             │                    │                      │
+  │ insufficient funds          │ yes                │ ✓                    │
+  │ (rejected)                  │                    │                      │
+  ├─────────────────────────────┼────────────────────┼──────────────────────┤
+  │ Entry on a locked account   │ was no, now yes    │ fixed                │
+  │ (rejected)                  │                    │                      │
+  ├─────────────────────────────┼────────────────────┼──────────────────────┤
+  │ Deposit that would overflow │                    │ ✓, if you count      │
+  │  available or total         │ yes                │ overflow as a        │
+  │                             │                    │ rejection            │
+  ├─────────────────────────────┼────────────────────┼──────────────────────┤
+  │ Malformed record (skipped   │ no                 │ ✓                    │
+  │ before routing)             │                    │                      │
+  ├─────────────────────────────┼────────────────────┼──────────────────────┤
+  │ Id reused by another client │ no                 │ ✓                    │
+  │  (router DuplicateId)       │                    │                      │
+  ├─────────────────────────────┼────────────────────┼──────────────────────┤
+  │ Id reused by the same       │ no; the original   │                      │
+  │ client (processor           │ entry is untouched │ ✓                    │
+  │ DuplicateId)                │                    │                      │
+  ├─────────────────────────────┼────────────────────┼──────────────────────┤
+  │ Dispute, resolve or         │ never claims ids   │ ✓                    │
+  │ chargeback (any outcome)    │                    │                      │
+  └─────────────────────────────┴────────────────────┴──────────────────────┘
+
+  Overflow: today it counts as a rejection and uses up its id, which the README
+  states explicitly. If you'd rather treat it as a failure, the change is small.
+
+  Your journal entry 0002 still says at line 28 that "A withdrawal rejected
+  because the account is locked doesn't use up its id." That's now wrong, and it
+  contradicts line 192 of the same entry. I left it alone since the journal is
+  yours to edit.
+
+✻ Churned for 1m 8s · done 2:39 PM
