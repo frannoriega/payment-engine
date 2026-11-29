@@ -216,8 +216,9 @@ router/reorder thread.
 ### Memory
 Accounts are bounded by `u16` client ids. What grows with the input is the
 set of deposits and withdrawals kept around in case they're disputed later
-(`payment_engine_tracked_transactions`). A real system would move that into a
-store or expire old entries.
+(`payment_engine_tracked_transactions`), plus the router's map of which client
+owns each id. A real system would move that into a store or expire old
+entries.
 
 ## Testing
 
@@ -255,7 +256,8 @@ scripts/bench.sh        # throughput sweep over worker/parser splits
   across blocks, a read error partway through reported as fatal, and output order that doesn't depend on parser count or block size
   (down to 1-byte blocks).
 - **Export** (`src/export/csv.rs`). Rounding (nearest, half to even, negatives
-  that round to zero), `total` rounded from the exact sum, and the sample file
+  that round to zero), `total` exactly equal to the printed `available + held`
+  (no rounding drift), trailing zeros trimmed, and the sample file
   run through source, engine and export, checked against
   `samples/transactions.expected.csv`.
 - **Thread split** (`src/threads.rs`). Defaults, small machines, explicit
@@ -264,7 +266,8 @@ scripts/bench.sh        # throughput sweep over worker/parser splits
 ### End-to-end
 `scripts/e2e.sh` builds the release binary, runs it on
 `samples/transactions.csv`, and diffs stdout against the expected file. Before
-comparing, it trims spaces, ignores trailing zeros and sorts rows. Any engine
+comparing, it trims spaces and sorts rows (output order isn't fixed); amounts
+must match exactly as printed. Any engine
 arguments you pass are forwarded, so you can check other configurations:
 
 ```sh

@@ -16,9 +16,10 @@
 #   EXPECTED  expected accounts CSV   (default samples/transactions.expected.csv)
 #   PROFILE   cargo profile to build  (default release)
 #
-# Both files are normalized before comparing, so only meaning counts: spaces
-# around fields are trimmed, numbers lose trailing zeros (`0.0000` == `0`) and
-# rows are sorted (the spec doesn't fix their order). The header stays first.
+# Both files are normalized before comparing: spaces around fields are trimmed
+# and rows are sorted (the engine doesn't fix their order). The header stays
+# first. Amounts must match as printed, so the expected file uses the engine's
+# format (at most 4 decimals, trailing zeros trimmed: `0`, not `0.0000`).
 #
 # Exits 0 when the output matches, 1 on a mismatch (a diff is printed), and
 # non-zero on any build or run failure. The engine's stderr (logs,
@@ -55,7 +56,7 @@ if ! "$BIN" "$INPUT" "$@" > "$TMP/actual.csv" 2> "$TMP/stderr.log"; then
     exit 1
 fi
 
-# Trim fields, strip trailing zeros from decimals, sort rows under the header.
+# Trim fields and sort rows under the header.
 normalize() {
     awk -F, -v OFS=, '{
         for (i = 1; i <= NF; i++) {
