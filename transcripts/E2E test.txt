@@ -1,0 +1,152 @@
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Sonnet 5.5 · Claude Pro
+ ▝▝   ▝▝   ~/…/payment-engine
+
+
+❯ /clear                                                                        
+
+❯ Write a simple script that would work as an E2E for the whole program.        
+  You should use the same input/output as in samples to check for results.      
+  Make the script configurable: no configuration means run the program with     
+  defaults params; configuration ARE the params. That way we can reuse the same 
+  script but test for different scenarios/configurations; which will (in the    
+  future; NOT now) run in CI                                                    
+
+  Searched for 1 pattern, listed 1 directory, ran 1 shell command (ctrl+o to expand)
+
+⏺ Write(scripts/e2e.sh)
+  ⎿  Wrote 61 lines to scripts/e2e.sh
+       1 #!/usr/bin/env bash
+       2 # End-to-end test: runs the real binary on a sample input and ch
+         ecks that its
+       3 # stdout matches the expected accounts CSV exactly.
+       4 #
+       5 # Usage:
+       6 #   scripts/e2e.sh [ENGINE_ARGS...]
+       7 #
+       8 # ENGINE_ARGS are passed to the engine as-is, after the input pa
+         th. With none,
+     … +53 lines (ctrl+o to expand)
+
+⏺ Bash(chmod +x scripts/e2e.sh && scripts/e2e.sh; echo "rc=$?"; scripts/e2e.sh
+      --workers 1 --parsers 1; echo "rc=$?"; scripts/e2e.sh --workers 3
+      --parsers 5 --metrics-…)
+  ⎿  e2e: building (release)...
+     e2e: samples/transactions.csv with <defaults>
+     --- expected
+     … +306 lines (ctrl+o to expand)
+  ⎿  1 file changed (binary, mode only or too large to show)
+     scripts/e2e.sh
+
+⏺ The expected file writes zeros in mixed forms (0, 0.0, 0.00) while the engine
+  always uses four decimals, so I'm normalizing the numbers and sorting the rows
+  before comparing. · summary
+
+⏺ Bash(cd scripts && python3 - <<'EOF'
+      p='e2e.sh'…)
+  ⎿  e2e: building (release)...
+     e2e: samples/transactions.csv with <defaults>
+     e2e: PASS (26 accounts match)
+     … +26 lines (ctrl+o to expand)
+  ⎿  Updated scripts/e2e.sh +22 -3
+      16  #   EXPECTED  expected accounts CSV   (default samples/transact
+          ions.expected.csv)
+      17  #   PROFILE   cargo profile to build  (default release)
+      18  #
+      19 +# Both files are normalized before comparing, so only meaning c
+         +ounts: spaces                                                  
+      20 +# around fields are trimmed, numbers lose trailing zeros (`0.00
+         +00` == `0`) and                                                
+      21 +# rows are sorted (the spec doesn't fix their order). The heade
+         +r stays first.                                                 
+      22 +#                                                              
+      23  # Exits 0 when the output matches, 1 on a mismatch (a diff is p
+          rinted), and
+      24  # non-zero on any build or run failure. The engine's stderr (lo
+          gs,
+      25  # rejections) is kept out of the comparison and shown only on f
+          ailure.
+     ...
+      37  esac
+      38 
+      39  for f in "$INPUT" "$EXPECTED"; do
+      36 -    [ -f "$f" ] || { echo "e2e: missing file: $f" >&2; exit 2; 
+         -}                                                              
+      40 +    [ -r "$f" ] || { echo "e2e: missing file: $f" >&2; exit 2; 
+         +}                                                              
+      41  done
+      42 
+      43  echo "e2e: building ($PROFILE)..." >&2
+     ...
+      55      exit 1
+      56  fi
+      57 
+      54 -if diff -u --label expected --label actual "$EXPECTED" "$TMP/ac
+         -tual.csv"; then                                                
+      58 +# Trim fields, strip trailing zeros from decimals, sort rows un
+         +der the header.                                                
+      59 +normalize() {                                                  
+      60 +    awk -F, -v OFS=, '{                                        
+      61 +        for (i = 1; i <= NF; i++) {                            
+      62 +            gsub(/^[ \t]+|[ \t\r]+$/, "", $i)                  
+      63 +            if ($i ~ /^-?[0-9]+\.[0-9]*$/) { sub(/0+$/, "", $i)
+         +; sub(/\.$/, "", $i) }                                         
+      64 +            if ($i == "-0") $i = "0"                           
+      65 +        }                                                      
+      66 +        print                                                  
+      67 +    }' "$1" | { IFS= read -r header; echo "$header"; sort -t, -
+         +k1,1n; }                                                       
+      68 +}                                                              
+      69 +                                                               
+      70 +normalize "$EXPECTED" > "$TMP/expected.norm"                   
+      71 +normalize "$TMP/actual.csv" > "$TMP/actual.norm"               
+      72 +                                                               
+      73 +if diff -u --label expected --label actual "$TMP/expected.norm"
+         + "$TMP/actual.norm"; then                                      
+      74      echo "e2e: PASS ($(($(wc -l < "$EXPECTED") - 1)) accounts m
+          atch)" >&2
+      75  else
+     … +6 lines (ctrl+o to expand)
+
+⏺ I added scripts/e2e.sh. It builds the binary, runs it on
+  samples/transactions.csv and compares the result to
+  samples/transactions.expected.csv. It passes with the default settings and
+  with each configuration I tried.
+
+  How you configure it:
+  scripts/e2e.sh                                    # program defaults
+  scripts/e2e.sh --workers 1 --parsers 1            # any arguments go straight 
+  to the program
+  scripts/e2e.sh --workers 3 --parsers 5 --metrics-dump
+  These environment variables are optional:
+  - INPUT: the transactions file to run on.
+  - EXPECTED: the file to compare against.
+  - PROFILE: the cargo build profile (defaults to release).
+
+  For CI later, each scenario is one line in a job matrix.
+
+  It exits:
+  - 0 if the output matches.
+  - 1 if the output differs (it prints a diff and the last 20 lines of the
+    program's logs) or if the program fails.
+  - 2 if the input or expected file is missing.
+
+  How it compares: a plain text comparison failed at first, because
+  transactions.expected.csv writes the same value in different ways (0, 0.0,
+  0.00) and the program always prints 0.0000. So the script tidies both files
+  before comparing them:
+  - It trims spaces around each field.
+  - It drops trailing zeros from numbers.
+  - It sorts the rows by client, keeping the header first, since the spec
+    doesn't fix the row order.
+
+  A wrong balance or a missing row still shows up as a failure.
+
+  What I ran:
+  - Defaults, 1:1 and 3:5 with --metrics-dump: all passed.
+  - A copy of the expected file with one balance changed: the script failed and
+    showed the right line in the diff.
+  - An unknown option: the script failed, because the program exited with an
+    error.
+
+✻ Baked for 39s · done 10:31 AM
