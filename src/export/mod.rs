@@ -10,6 +10,7 @@ use crate::account::Account;
 
 pub use self::csv::CsvExport;
 
+/// A destination for the final account states.
 pub trait AccountExport {
     /// Exports the final state of every account, each client exactly once and
     /// in no particular order (implementations sort if they need to).

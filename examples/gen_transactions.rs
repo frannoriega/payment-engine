@@ -20,6 +20,7 @@ use std::io::{BufWriter, Write};
 struct Rng(u64);
 
 impl Rng {
+    /// The next pseudo-random value.
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
@@ -27,6 +28,7 @@ impl Rng {
         self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
+    /// A value in `0..n` (slightly biased, which is fine for test data).
     fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }

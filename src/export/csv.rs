@@ -20,10 +20,12 @@ use crate::account::Account;
 /// [`BufWriter`](std::io::BufWriter) so it's a handful of syscalls rather
 /// than one per row.
 pub struct CsvExport<W> {
+    /// Where the CSV goes. Flushed at the end of each export.
     out: W,
 }
 
 impl<W: Write> CsvExport<W> {
+    /// Writes to `out` as is (no buffering added).
     pub fn new(out: W) -> Self {
         Self { out }
     }
@@ -47,26 +49,28 @@ impl<W: Write> AccountExport for CsvExport<W> {
 /// Decimal places in the output.
 const DECIMALS: u32 = 4;
 
+/// Rounds to [`DECIMALS`] places, half to even.
 fn round(value: Decimal) -> Decimal {
     value.round_dp_with_strategy(DECIMALS, RoundingStrategy::MidpointNearestEven)
 }
 
+/// Formats an amount for output: rounded, with trailing zeros (and a bare
+/// trailing `.`) trimmed, so `1.5000` prints as `1.5` and `2.0000` as `2`.
 fn amount(value: Decimal) -> String {
     let rounded = round(value);
-    // Rounding has already happened, so the precision only pads with zeros.
-    // I've added some trimming so the values are better for human readability
+    // Rounding has already happened, so the precision only pads with zeros,
+    // which are then trimmed for readability.
     format!("{rounded:.prec$}", prec = DECIMALS as usize)
         .trim_end_matches('0')
         .trim_end_matches('.')
         .to_string()
 }
 
-/// Writes a header and one row per account.
+/// Writes a header and one row per account, then flushes.
 fn write_accounts(
     mut out: impl Write,
     accounts: impl IntoIterator<Item = Account>,
 ) -> std::io::Result<()> {
-    let accounts: Vec<Account> = accounts.into_iter().collect();
     writeln!(out, "client,available,held,total,locked")?;
     for a in accounts {
         let available = round(a.available);
@@ -183,7 +187,7 @@ mod tests {
 
     /// End to end: the sample file through the engine and the writer gives
     /// the values in `samples/transactions.expected.csv`, every amount with
-    /// exactly four decimals. The sample includes amounts with more than
+    /// at most four decimals. The sample includes amounts with more than
     /// four decimals, which only the output rounds.
     #[tokio::test(flavor = "multi_thread")]
     async fn sample_csv_output_matches_expected_file() {

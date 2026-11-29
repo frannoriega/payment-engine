@@ -50,11 +50,13 @@ use tracing::{debug, trace, warn};
 use crate::{
     event::Event,
     processor::{EventProcessor, Rejection},
-    source::TxSource,
+    source::{SourceError, TxSource},
     telemetry::{self, Flush, FlushMetrics, Stage, Tally, WorkerMetrics},
     types::{ClientId, TxId},
 };
 
+/// Tuning for [`ShardedEngine`]. None of it changes the results, only speed
+/// and latency.
 #[derive(Clone, Copy, Debug)]
 pub struct EngineConfig {
     /// Worker threads (at least one); clients are sharded across them.
@@ -79,7 +81,9 @@ impl Default for EngineConfig {
 /// catch up (backpressure, so a fast source can't fill memory).
 const CHANNEL_CAPACITY: usize = 16;
 
+/// The router's side of one worker.
 struct Shard {
+    /// Bounded queue of batches to the worker.
     queue: mpsc::Sender<Vec<Event>>,
     /// Events routed to this shard but not yet sent.
     pending: Vec<Event>,
@@ -88,6 +92,8 @@ struct Shard {
 }
 
 impl Shard {
+    /// Sends the pending events as one batch, if there are any. Waits if
+    /// the worker's queue is full.
     async fn flush(
         &mut self,
         batch_size: usize,
@@ -109,18 +115,30 @@ impl Shard {
     }
 }
 
+/// Routes events to per-client worker threads and collects their final
+/// state (see the module docs).
+///
+/// Lifecycle: [`new`](Self::new) spawns the workers, [`run`](Self::run)
+/// feeds them a source (it can be called more than once), and
+/// [`finish`](Self::finish) drains them and returns their processors.
 pub struct ShardedEngine {
+    /// One per worker; shard `i` gets the clients with `client % len == i`.
     shards: Vec<Shard>,
+    /// From [`EngineConfig::batch_size`], at least one.
     batch_size: usize,
+    /// From [`EngineConfig::flush_after`].
     flush_after: Duration,
     /// When the oldest event still sitting in a partial batch arrived.
     /// Cleared only when every batch is flushed, so after a full batch
     /// goes out it may be older than the oldest event left. That can only
     /// make a timed flush come early, never late.
     oldest_pending: Option<Instant>,
+    /// Worker threads, in shard order; each returns its processor when its
+    /// queue closes.
     workers: Vec<JoinHandle<EventProcessor>>,
     /// Which client first used each entry id (see module docs).
     owners: HashMap<TxId, ClientId>,
+    /// Counts batches sent, by trigger.
     flushes: FlushMetrics,
     /// Events processed by all workers; lets tests see batches arrive.
     #[cfg(test)]
@@ -203,10 +221,13 @@ impl ShardedEngine {
         }
     }
 
-    /// Feeds every transaction from `source` to the workers. A bad record or
-    /// a rejected transaction doesn't stop the run: it's logged as a warning
-    /// (on stderr; stdout is reserved for the accounts output). Fails only if
-    /// a worker stops.
+    /// Feeds every transaction from `source` to the workers. A malformed
+    /// record or a rejected transaction doesn't stop the run: it's logged as
+    /// a warning (on stderr; stdout is reserved for the accounts output).
+    ///
+    /// Fails if the source reports a [`SourceError::Fatal`] (the input is
+    /// incomplete, so no result built from it can be trusted) or a worker
+    /// stops.
     pub async fn run(&mut self, mut source: impl TxSource) -> anyhow::Result<()> {
         loop {
             let Some(tx) = self.next_or_flush(pin!(source.next())).await? else {
@@ -214,11 +235,12 @@ impl ShardedEngine {
             };
             let event = match tx {
                 Ok(tx) => Event::from(tx),
-                Err(e) => {
+                Err(SourceError::Malformed(e)) => {
                     telemetry::record_malformed();
                     warn!(reason = format!("{e:#}"), "skipping malformed record");
                     continue;
                 }
+                Err(SourceError::Fatal(e)) => return Err(e.context("input failed")),
             };
             match self.route(&event) {
                 Ok(shard) => self.push(shard, event).await?,
@@ -479,11 +501,11 @@ mod tests {
     }
 
     /// A source fed by the test, which can go quiet like a live stream.
-    struct ChannelSource(mpsc::UnboundedReceiver<Tx>);
+    struct ChannelSource(mpsc::UnboundedReceiver<Result<Tx, SourceError>>);
 
     impl TxSource for ChannelSource {
-        async fn next(&mut self) -> Option<anyhow::Result<Tx>> {
-            self.0.recv().await.map(Ok)
+        async fn next(&mut self) -> Option<Result<Tx, SourceError>> {
+            self.0.recv().await
         }
     }
 
@@ -506,13 +528,13 @@ mod tests {
         });
 
         for id in 0..3 {
-            feed.send(Tx::new(
+            feed.send(Ok(Tx::new(
                 id,
                 id as ClientId,
                 TxType::Deposit {
                     amount: Decimal::ONE,
                 },
-            ))
+            )))
             .unwrap();
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -525,17 +547,57 @@ mod tests {
         }
 
         // The source is still open; more events still go through.
-        feed.send(Tx::new(
+        feed.send(Ok(Tx::new(
             3,
             0,
             TxType::Deposit {
                 amount: Decimal::ONE,
             },
-        ))
+        )))
         .unwrap();
         drop(feed);
         let b = balances(&running.await.unwrap().finish().await.unwrap());
         assert_eq!(b[&0], (Decimal::TWO, Decimal::ZERO, false));
         assert_eq!(b[&2], (Decimal::ONE, Decimal::ZERO, false));
+    }
+
+    fn deposit(id: TxId, client: ClientId) -> Result<Tx, SourceError> {
+        Ok(Tx::new(
+            id,
+            client,
+            TxType::Deposit {
+                amount: Decimal::ONE,
+            },
+        ))
+    }
+
+    /// A malformed record is skipped and the run carries on.
+    #[tokio::test]
+    async fn malformed_records_are_skipped() {
+        let (feed, rx) = mpsc::unbounded_channel();
+        feed.send(deposit(1, 1)).unwrap();
+        feed.send(Err(SourceError::Malformed(anyhow!("line 3: bad"))))
+            .unwrap();
+        feed.send(deposit(2, 1)).unwrap();
+        drop(feed);
+        let mut engine = ShardedEngine::new(config(2, 1));
+        engine.run(ChannelSource(rx)).await.unwrap();
+        let b = balances(&engine.finish().await.unwrap());
+        assert_eq!(b[&1], (Decimal::TWO, Decimal::ZERO, false));
+    }
+
+    /// A fatal source error stops the run with an error, even though the
+    /// source still had transactions after it.
+    #[tokio::test]
+    async fn fatal_source_errors_stop_the_run() {
+        let (feed, rx) = mpsc::unbounded_channel();
+        feed.send(deposit(1, 1)).unwrap();
+        feed.send(Err(SourceError::Fatal(anyhow!("disk on fire"))))
+            .unwrap();
+        feed.send(deposit(2, 1)).unwrap();
+        drop(feed);
+        let mut engine = ShardedEngine::new(config(2, 1));
+        let err = engine.run(ChannelSource(rx)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("disk on fire"), "{err:#}");
     }
 }

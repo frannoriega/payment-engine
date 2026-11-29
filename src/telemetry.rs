@@ -37,15 +37,27 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{event::EventKind, processor::EventProcessor, processor::Rejection};
 
+// Metric names. Their labels and meanings are registered in `describe`.
+
+/// Events seen, by family, kind and outcome.
 pub const EVENTS: &str = "payment_engine_events_total";
+/// Rejected events, by kind, reason and stage.
 pub const REJECTIONS: &str = "payment_engine_rejections_total";
+/// Input records that couldn't be parsed.
 pub const MALFORMED: &str = "payment_engine_malformed_records_total";
+/// Events processed, by worker.
 pub const WORKER_EVENTS: &str = "payment_engine_worker_events_total";
+/// Batches queued for each worker.
 pub const WORKER_QUEUE: &str = "payment_engine_worker_queue_batches";
+/// Batches sent to workers, by [`Flush`] trigger.
 pub const BATCHES_SENT: &str = "payment_engine_batches_sent_total";
+/// Accounts held, by worker.
 pub const ACCOUNTS: &str = "payment_engine_accounts";
+/// Entries kept for disputes, by worker.
 pub const TRACKED_TXS: &str = "payment_engine_tracked_transactions";
+/// Thread split, by stage.
 pub const THREADS_CONFIGURED: &str = "payment_engine_threads_configured";
+/// Cores busy on average since the previous sample.
 pub const CPU_UTILIZATION: &str = "process_cpu_utilization";
 
 /// How often process gauges (CPU, threads, memory) are sampled.
@@ -63,7 +75,9 @@ pub fn init_logging() {
 
 /// The installed metrics recorder, and the process sampler feeding it.
 pub struct Metrics {
+    /// Renders the recorder's current values.
     handle: PrometheusHandle,
+    /// Shared with the periodic sampling task, so `render` can sample too.
     sampler: Arc<Mutex<ProcessSampler>>,
 }
 
@@ -119,6 +133,7 @@ impl Metrics {
     }
 }
 
+/// Registers help text for every metric this crate emits.
 fn describe() {
     describe_counter!(
         EVENTS,
@@ -154,11 +169,14 @@ fn describe() {
 /// Process gauges: `metrics-process` covers CPU seconds, threads and memory;
 /// a CPU utilization gauge is derived here from successive CPU times.
 struct ProcessSampler {
+    /// The `metrics-process` collector for the standard `process_*` gauges.
     collector: metrics_process::Collector,
+    /// Wall time and CPU time at the previous sample.
     last: Option<(Instant, Duration)>,
 }
 
 impl ProcessSampler {
+    /// Describes the process metrics and takes the first CPU reading.
     fn new() -> Self {
         let collector = metrics_process::Collector::default();
         collector.describe();
@@ -168,6 +186,8 @@ impl ProcessSampler {
         }
     }
 
+    /// Updates the process gauges, and the CPU utilization over the time
+    /// since the previous sample.
     fn sample(&mut self) {
         self.collector.collect();
         let (Some(cpu), now) = (cpu_time(), Instant::now()) else {
@@ -222,6 +242,7 @@ pub enum Stage {
 }
 
 impl Stage {
+    /// The `stage` metric label.
     fn as_str(self) -> &'static str {
         match self {
             Stage::Router => "router",
@@ -249,11 +270,14 @@ pub fn record_malformed() {
 /// One batch's outcomes, counted locally by a worker.
 #[derive(Default)]
 pub struct Tally {
-    applied: [u64; 5],
-    rejected: [u64; 5],
+    /// Applied events, indexed by [`EventKind::index`].
+    applied: [u64; EventKind::ALL.len()],
+    /// Rejected events, indexed by [`EventKind::index`].
+    rejected: [u64; EventKind::ALL.len()],
 }
 
 impl Tally {
+    /// Counts one applied event.
     pub fn applied(&mut self, kind: EventKind) {
         self.applied[kind.index()] += 1;
     }
@@ -267,14 +291,20 @@ impl Tally {
 /// A worker's metric handles, registered once so recording a batch is a few
 /// atomic adds, without label lookups.
 pub struct WorkerMetrics {
-    applied: [Counter; 5],
-    rejected: [Counter; 5],
+    /// [`EVENTS`] with `outcome="applied"`, indexed by [`EventKind::index`].
+    applied: [Counter; EventKind::ALL.len()],
+    /// [`EVENTS`] with `outcome="rejected"`, indexed by [`EventKind::index`].
+    rejected: [Counter; EventKind::ALL.len()],
+    /// [`WORKER_EVENTS`] for this worker.
     events: Counter,
+    /// [`ACCOUNTS`] for this worker.
     accounts: Gauge,
+    /// [`TRACKED_TXS`] for this worker.
     tracked: Gauge,
 }
 
 impl WorkerMetrics {
+    /// Registers the handles for worker number `worker`.
     pub fn new(worker: usize) -> Self {
         let events = |outcome: &'static str| {
             EventKind::ALL.map(|kind| {
@@ -310,7 +340,8 @@ impl WorkerMetrics {
     }
 }
 
-/// Why a batch was sent to a worker.
+/// Why a batch was sent to a worker. The declaration order must match the
+/// labels in [`FlushMetrics::new`], which are indexed by `trigger as usize`.
 #[derive(Clone, Copy)]
 pub enum Flush {
     /// The batch reached the batch size.
@@ -325,10 +356,12 @@ pub enum Flush {
 pub struct FlushMetrics([Counter; 3]);
 
 impl FlushMetrics {
+    /// Registers one counter per trigger.
     pub fn new() -> Self {
         FlushMetrics(["full", "idle", "finish"].map(|t| counter!(BATCHES_SENT, "trigger" => t)))
     }
 
+    /// Counts one batch sent for `trigger`.
     pub fn record(&self, trigger: Flush) {
         self.0[trigger as usize].increment(1);
     }

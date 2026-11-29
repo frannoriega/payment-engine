@@ -58,11 +58,17 @@ Log verbosity comes from `RUST_LOG` (default `warn`), for example
 - **The header decides column order.** Columns are matched by name
   (`type`, `client`, `tx`, `amount`, case-insensitive), so they can come in any
   order. If one is missing, the run fails at startup.
+- **Transaction types are case-insensitive too.** `deposit`, `Deposit` and
+  `DEPOSIT` are all the same type.
 - **Whitespace around fields is ignored.** Dispute, resolve and chargeback rows
   may leave out the trailing `amount`.
 - **Malformed rows are skipped, not fatal.** This covers an unknown type, a
   non-numeric field, a negative amount, or a deposit or withdrawal with no
   amount. Each one is logged with its line number and the run continues.
+- **A failure reading the input is fatal.** If the input can't be read
+  partway through (an I/O error, or a parser that crashed), transactions are
+  missing, so any balances would be wrong. The run stops with a non-zero exit
+  and prints no accounts, rather than reporting results from part of the input.
 - **No quoted fields that contain newlines.** The parallel parser cuts the
   input at any `\n`. This format never needs quoting.
 
@@ -88,7 +94,7 @@ Log verbosity comes from `RUST_LOG` (default `warn`), for example
   spent. A chargeback can then leave the client in debt.
 - **Only the client who owns a transaction can dispute, resolve or charge
   it back.** This is arguably not what we really want (or at least it's weird that a client would
-  resolve it's own disputes), but since we only know of different clients, I did
+  resolve its own disputes), but since we only know of different clients, I did
   that for the sake of ownership. In real life, the resolution would be made by the bank, probably;
   not the client itself. Also, claims on unknown transactions are ignored.
 - **The dispute lifecycle runs one way:** undisputed → disputed → resolved or
@@ -104,7 +110,7 @@ Log verbosity comes from `RUST_LOG` (default `warn`), for example
   pins it so any change has to be deliberate. My interpretation is "the client made a withdrawal
   that's being disputed; since the money is already out (withdrawn), we are still taking the same
   amount from `available` as collateral until resolved. If the client didn't have sufficient funds,
-  `available` go into negative (they owe the bank?)". Seems reasonable enough for the sake of this
+  `available` goes negative (they owe the bank?)". Seems reasonable enough for the sake of this
   project. Can be easily changed as well.
 - **Zero-amount deposits are accepted.** No harm, no foul.
 
@@ -172,8 +178,10 @@ ordering only matters *within each client*. The engine relies on that:
 A buffered CSV writer on stdout. It handles rounding and formatting.
 
 ### Extension points
-`TxSource` (`next() -> Option<Result<Tx>>`) and `AccountExport`
-(`export(Vec<Account>)`) are async traits. Adding a TCP stream, a queue, or a
+`TxSource` (`next() -> Option<Result<Tx, SourceError>>`) and `AccountExport`
+(`export(Vec<Account>)`) are async traits. A source reports two kinds of
+error: `Malformed` (one record lost; the engine logs it and moves on) and
+`Fatal` (the input itself failed; the engine stops). Adding a TCP stream, a queue, or a
 database sink means implementing one trait and adding a CLI variant. The
 engine doesn't change.
 
@@ -214,7 +222,7 @@ store or expire old entries.
 ## Testing
 
 ```sh
-cargo test              # unit, property and integration tests (50 tests)
+cargo test              # unit, property and integration tests (55 tests)
 scripts/e2e.sh          # real binary vs samples/transactions.expected.csv
 scripts/bench.sh        # throughput sweep over worker/parser splits
 ```
@@ -239,11 +247,12 @@ scripts/bench.sh        # throughput sweep over worker/parser splits
   (1–5) and batch size (1–19), sharded results equal a single sequential
   processor's. The sample file gives the same result at every worker count and
   batch size. Cross-client id reuse is rejected by the router. Partial batches
-  are flushed when a live source goes quiet.
-- **CSV source** (`src/source/csv.rs`). Every transaction type, whitespace,
+  are flushed when a live source goes quiet. Malformed records are skipped,
+  and a fatal source error stops the run.
+- **CSV source** (`src/source/csv.rs`). Every transaction type (in any case), whitespace,
   missing amounts, columns in any order, a missing header, a last line with no
-  trailing newline, bad rows reported with the right line number across
-  blocks, and output order that doesn't depend on parser count or block size
+  trailing newline, bad rows reported as malformed with the right line number
+  across blocks, a read error partway through reported as fatal, and output order that doesn't depend on parser count or block size
   (down to 1-byte blocks).
 - **Export** (`src/export/csv.rs`). Rounding (nearest, half to even, negatives
   that round to zero), `total` rounded from the exact sum, and the sample file

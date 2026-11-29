@@ -1,3 +1,19 @@
+//! A toy payments engine: reads transactions, applies them to client
+//! accounts, and writes every account's final state.
+//!
+//! The pipeline is source → engine → export:
+//!
+//! - [`source`]: a [`TxSource`](source::TxSource) yields transactions in
+//!   input order ([`CsvSource`] parses CSV on several threads).
+//! - [`engine`]: [`ShardedEngine`] routes them by client to worker threads,
+//!   each running an [`EventProcessor`](processor::EventProcessor) that
+//!   applies the rules.
+//! - [`export`]: an [`AccountExport`] writes the merged accounts
+//!   ([`CsvExport`] to stdout).
+//!
+//! `main` only parses the CLI and wires these together. See `README.md` for
+//! the assumptions and design notes.
+
 mod account;
 mod engine;
 mod event;
@@ -57,12 +73,14 @@ struct Cli {
     metrics_dump: bool,
 }
 
+/// Implementations of [`TxSource`](source::TxSource) selectable from the CLI.
 #[derive(Clone, Copy, ValueEnum)]
 enum SourceKind {
     /// CSV file with a `type, client, tx, amount` header.
     Csv,
 }
 
+/// Implementations of [`AccountExport`] selectable from the CLI.
 #[derive(Clone, Copy, ValueEnum)]
 enum ExportKind {
     /// CSV with a `client, available, held, total, locked` header, on stdout.

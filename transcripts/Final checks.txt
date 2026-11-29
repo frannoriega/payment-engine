@@ -1,0 +1,1487 @@
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Sonnet 5.5 · Claude Pro
+ ▝▝   ▝▝   ~/…/payment-engine
+
+
+❯ /clear                                                                        
+
+❯ I want you to do a final sweep on this project, and take this opportunity to  
+  document the code if docs are missing                                         
+
+  Read 4 files, ran 2 shell commands · 1 failed (ctrl+o to expand)
+
+⏺ Still reading through the source (engine, telemetry, processor, CSV source
+  done). Next: the rest of the source/processor tests, then build, clippy and
+  the doc-lint pass.
+
+  Read 1 file, ran 3 shell commands (ctrl+o to expand)
+
+⏺ Clippy, fmt, rustdoc and all 50 tests are clean, and the missing-docs lint
+  flags the data model, the processor API and some struct fields. I'm writing
+  those docs next, plus a few small tidy-ups. · summary
+
+⏺ Write(src/types.rs)
+  ⎿  Added 29 lines, removed 2 lines
+       1 +//! The engine's internal event payloads, split by what they do
+         + to an account.                                                
+       2 +//!                                                            
+       3 +//! Parsed [`Tx`](crate::transaction::Tx)s are converted into t
+         +hese (through                                                  
+       4 +//! [`Event`](crate::event::Event)) before processing. An [`Ent
+         +ry`] moves                                                     
+       5 +//! money and is remembered so it can be disputed later. A [`Di
+         +spute`] only                                                   
+       6 +//! points at an earlier entry by id.                          
+       7 +                                                               
+       8  use rust_decimal::Decimal;
+       9 
+       3 -// `u16` per requirements                                      
+      10 +/// Client identifier (`u16` per the spec).                    
+      11  pub type ClientId = u16;
+       5 -// `u32` per requirements;                                     
+      12 +/// Transaction identifier (`u32` per the spec). Globally uniqu
+         +e across                                                       
+      13 +/// deposits and withdrawals.                                  
+      14  pub type TxId = u32;
+      15 
+      16 +/// Direction of an [`Entry`].                                 
+      17  #[derive(Clone, Debug)]
+      18  pub enum EntryType {
+      19 +    /// Credits `available`.                                   
+      20      Deposit,
+      21 +    /// Debits `available`, if it holds enough.                
+      22      Withdrawal,
+      23  }
+      24 
+      25 +/// A deposit or withdrawal: the only events that move money in
+         + or out.                                                       
+      26  #[derive(Clone, Debug)]
+      27  pub struct Entry {
+      28 +    /// This entry's own id, which later disputes refer to.    
+      29      pub id: TxId,
+      30 +    /// Account the money moves in or out of.                  
+      31      pub client: ClientId,
+      32 +    /// Non-negative, at full input precision (rounded only on 
+         +export).                                                       
+      33      pub amount: Decimal,
+      34 +    /// Deposit or withdrawal.                                 
+      35      pub entry_type: EntryType,
+      36  }
+      37 
+      38 +/// Step of the dispute lifecycle a [`Dispute`] event requests.
+      39  #[derive(Clone, Debug)]
+      40  pub enum DisputeType {
+      41 +    /// Opens a dispute: the entry's amount moves from `availab
+         +le` to `held`.                                                 
+      42      Dispute,
+      43 +    /// Closes an open dispute in the client's favour: `held` g
+         +oes back to                                                    
+      44 +    /// `available`.                                           
+      45      Resolve,
+      46 +    /// Closes an open dispute by reversing it: `held` is remov
+         +ed and the                                                     
+      47 +    /// account is locked.                                     
+      48      Chargeback,
+      49  }
+      50 
+      51 +/// A claim on an earlier [`Entry`]. Carries no amount: it acts
+         + on the                                                        
+      52 +/// referenced entry's.                                        
+      53  #[derive(Clone, Debug)]
+      54  pub struct Dispute {
+      55 +    /// Id of the entry being disputed, resolved or charged bac
+         +k.                                                             
+      56      pub id: TxId,
+      57 +    /// Client making the claim. Must be the entry's owner.    
+      58      pub client: ClientId,
+      59 +    /// Which lifecycle step this is.                          
+      60      pub dispute_type: DisputeType,
+      61  }
+
+⏺ Write(src/account.rs)
+  ⎿  Added 20 lines, removed 4 lines
+       1 +//! A client's balances.                                       
+       2 +                                                               
+       3  use rust_decimal::Decimal;
+       4 
+       3 -// I'm making this `Copy` since it holds little information, an
+         -d it's easier                                                  
+       4 -// than having to explicitly clone                             
+       5 +use crate::types::ClientId;                                    
+       6 +                                                               
+       7 +/// The state of one client's account, at full precision.      
+       8 +///                                                            
+       9 +/// `total` isn't stored: it's always `available + held`, and t
+         +he export                                                      
+      10 +/// computes it from the rounded parts so the printed row adds 
+         +up exactly.                                                    
+      11 +///                                                            
+      12 +/// `Copy` because it's small, which saves explicit clones when
+         + taking                                                        
+      13 +/// snapshots.                                                 
+      14  #[derive(Copy, Clone)]
+      15  pub struct Account {
+       7 -    pub client: u16,                                           
+      16 +    /// Owner of the account.                                  
+      17 +    pub client: ClientId,                                      
+      18 +    /// Funds that can be withdrawn. Can go negative when a dis
+         +pute holds                                                     
+      19 +    /// funds that were already spent.                         
+      20      pub available: Decimal,
+      21 +    /// Funds frozen by open disputes. Never negative.         
+      22      pub held: Decimal,
+      23 +    /// Set by a chargeback, and never cleared. A locked accoun
+         +t rejects                                                      
+      24 +    /// every later transaction.                               
+      25      pub locked: bool,
+      26  }
+      27 
+      28  impl Account {
+      14 -    pub fn empty(client: u16) -> Self {                        
+      29 +    /// A new account with zero balances, unlocked.            
+      30 +    pub fn empty(client: ClientId) -> Self {                   
+      31          Account {
+      32              client,
+      33              available: Default::default(),
+
+⏺ Write(src/transaction.rs)
+  ⎿  Added 31 lines, removed 7 lines
+       1 +//! Transactions as a [`TxSource`](crate::source::TxSource) pro
+         +duces them.                                                    
+       2 +//!                                                            
+       3 +//! This mirrors the input format, one variant per `type` value
+         +. The engine                                                   
+       4 +//! converts it into an [`Event`](crate::event::Event) before p
+         +rocessing.                                                     
+       5 +                                                               
+       6  use rust_decimal::Decimal;
+       7 
+       8  use crate::types::{ClientId, TxId};
+       9 
+       5 -/// The different type of transactions that can occur          
+      10 +/// The different types of transaction. Only deposits and withd
+         +rawals carry                                                   
+      11 +/// an amount; the dispute family refers to an earlier transact
+         +ion's.                                                         
+      12  pub enum TxType {
+       7 -    Deposit { amount: Decimal },                               
+       8 -    Withdrawal { amount: Decimal },                            
+      13 +    /// Credits the client's account.                          
+      14 +    Deposit {                                                  
+      15 +        /// Non-negative amount (sources reject negatives).    
+      16 +        amount: Decimal,                                       
+      17 +    },                                                         
+      18 +    /// Debits the client's account.                           
+      19 +    Withdrawal {                                               
+      20 +        /// Non-negative amount (sources reject negatives).    
+      21 +        amount: Decimal,                                       
+      22 +    },                                                         
+      23 +    /// Opens a dispute on transaction `id`.                   
+      24      Dispute,
+      25 +    /// Resolves the open dispute on transaction `id`.         
+      26      Resolve,
+      27 +    /// Charges back the disputed transaction `id`, locking the
+         + account.                                                      
+      28      Chargeback,
+      29  }
+      30 
+      31 +/// One input transaction.                                     
+      32  pub struct Tx {
+      15 -    /// Transaction ID                                         
+      16 -    // `u32` per requirements                                  
+      33 +    /// Transaction id. For a deposit or withdrawal it's the tr
+         +ansaction's                                                    
+      34 +    /// own id; for the dispute family, the id of the transacti
+         +on referred to.                                                
+      35      id: TxId,
+      18 -    /// Client associated with the transaction                 
+      36 +    /// Client associated with the transaction.                
+      37      client: ClientId,
+      20 -    /// Transaction type                                       
+      38 +    /// Transaction type.                                      
+      39      tx_type: TxType,
+      40  }
+      41 
+      42  impl Tx {
+      43 +    /// Builds a transaction. No validation happens here: the p
+         +rocessor                                                       
+      44 +    /// applies the rules.                                     
+      45      pub fn new(id: TxId, client: ClientId, tx_type: TxType) ->
+          Self {
+      46          Tx {
+      47              id,
+     ...
+      50          }
+      51      }
+      52 
+      53 +    /// The transaction's id, or the id it refers to (see [`Tx:
+         +:id`] field                                                    
+      54 +    /// docs).                                                 
+      55      pub fn id(&self) -> TxId {
+      56          self.id
+      57      }
+      58 
+      59 +    /// The client that sent the transaction.                  
+      60      pub fn client(&self) -> ClientId {
+      61          self.client
+      62      }
+      63 
+      64 +    /// What kind of transaction this is, with its amount if it
+         + has one.                                                      
+      65      pub fn tx_type(&self) -> &TxType {
+      66          &self.tx_type
+      67      }
+
+⏺ Update(src/transaction.rs)
+  ⎿  Added 2 lines, removed 2 lines
+      50          }
+      51      }
+      52 
+      53 -    /// The transaction's id, or the id it refers to (see [`Tx:
+         -:id`] field                                                    
+      54 -    /// docs).                                                 
+      53 +    /// The transaction's own id for a deposit or withdrawal. F
+         +or the dispute                                                 
+      54 +    /// family, the id of the transaction it refers to.        
+      55      pub fn id(&self) -> TxId {
+      56          self.id
+      57      }
+
+⏺ Update(src/event.rs)
+  ⎿  Added 11 lines
+       1 +//! What the engine routes and the processor applies.          
+       2 +//!                                                            
+       3 +//! An [`Event`] is a [`Tx`] regrouped by effect: entries move 
+         +money, disputes                                                
+       4 +//! act on an earlier entry. [`EventKind`] flattens both back i
+         +nto the five                                                   
+       5 +//! input types, for logs and metric labels.                   
+       6 +                                                               
+       7  use crate::{
+       8      transaction::{Tx, TxType},
+       9      types::{ClientId, Dispute, DisputeType, Entry, EntryType, T
+          xId},
+      10  };
+      11 
+      12 +/// One transaction, ready to route and process.               
+      13  #[derive(Clone, Debug)]
+      14  pub enum Event {
+      15 +    /// A deposit or withdrawal.                               
+      16      Entry(Entry),
+      17 +    /// A dispute, resolve or chargeback on an earlier entry.  
+      18      Dispute(Dispute),
+      19  }
+      20 
+      21  impl Event {
+      22 +    /// Converts a parsed transaction. Never fails: every [`TxT
+         +ype`] maps to                                                  
+      23 +    /// exactly one event.                                     
+      24      pub fn from(tx: Tx) -> Self {
+      25          match tx.tx_type() {
+      26              TxType::Deposit { amount } => Event::Entry(Entry {
+
+⏺ Update(src/event.rs)
+  ⎿  Added 6 lines
+      57  /// The five event types, flattened, for logs and metric labels
+          .
+      58  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+      59  pub enum EventKind {
+      60 +    /// [`EntryType::Deposit`].                                
+      61      Deposit,
+      62 +    /// [`EntryType::Withdrawal`].                             
+      63      Withdrawal,
+      64 +    /// [`DisputeType::Dispute`].                              
+      65      Dispute,
+      66 +    /// [`DisputeType::Resolve`].                              
+      67      Resolve,
+      68 +    /// [`DisputeType::Chargeback`].                           
+      69      Chargeback,
+      70  }
+      71 
+      72  impl EventKind {
+      73 +    /// Every kind, in declaration order, so `ALL[k.index()] ==
+         + k`.                                                           
+      74      pub const ALL: [EventKind; 5] = [
+      75          EventKind::Deposit,
+      76          EventKind::Withdrawal,
+
+⏺ Update(src/event.rs)
+  ⎿  Added 2 lines
+      79          EventKind::Chargeback,
+      80      ];
+      81 
+      82 +    /// The input's `type` value, used as the `kind` log field 
+         +and metric                                                     
+      83 +    /// label.                                                 
+      84      pub fn as_str(self) -> &'static str {
+      85          match self {
+      86              EventKind::Deposit => "deposit",
+
+⏺ Update(src/event.rs)
+  ⎿  Added 1 line
+      106  }
+      107 
+      108  impl Event {
+      109 +    /// Which of the five input types this event came from.   
+      110      pub fn kind(&self) -> EventKind {
+      111          match self {
+      112              Event::Entry(e) => match e.entry_type {
+
+⏺ Update(src/event.rs)
+  ⎿  Added 1 line
+      129          }
+      130      }
+      131 
+      132 +    /// The client that sent the event. The router shards on t
+          +his.                                                          
+      133      pub fn client(&self) -> ClientId {
+      134          match self {
+      135              Event::Entry(e) => e.client,
+
+⏺ Now the processor: module doc, the variants, the state machine and process.
+
+⏺ Update(src/processor.rs)
+  ⎿  Added 20 lines
+       1 +//! The transaction rules: how each event changes one client's 
+         +account.                                                       
+       2 +//!                                                            
+       3 +//! [`EventProcessor`] is plain sequential state with no I/O an
+         +d no                                                           
+       4 +//! concurrency, so every rule can be unit-tested and checked a
+         +gainst a                                                       
+       5 +//! reference model in isolation. [`crate::engine`] runs one pe
+         +r shard.                                                       
+       6 +//!                                                            
+       7 +//! Effects on the account (`amount` is the referenced entry's)
+         +:                                                              
+       8 +//!                                                            
+       9 +//! | Event      | `available` | `held`    | Requires          
+         +                |                                              
+      10 +//! |------------|-------------|-----------|-------------------
+         +----------------|                                              
+      11 +//! | deposit    | `+ amount`  |           | new id            
+         +                |                                              
+      12 +//! | withdrawal | `- amount`  |           | new id, `amount <=
+         + available`     |                                              
+      13 +//! | dispute    | `- amount`  | `+ amount`| entry undisputed  
+         +                |                                              
+      14 +//! | resolve    | `+ amount`  | `- amount`| entry disputed    
+         +                |                                              
+      15 +//! | chargeback |             | `- amount`| entry disputed; lo
+         +cks the account |                                              
+      16 +//!                                                            
+      17 +//! Every event also requires an unlocked account, and a disput
+         +e-family event                                                 
+      18 +//! must come from the client that owns the entry. Anything tha
+         +t fails a                                                      
+      19 +//! check is rejected with a [`Rejection`] and changes nothing.
+      20 +                                                               
+      21  use std::collections::{HashMap, hash_map::Entry as Slot};
+      22 
+      23  use crate::{
+
+⏺ Update(src/processor.rs)
+  ⎿  Added 12 lines, removed 1 line
+      32  /// rejection already has the event, so it logs them as separat
+          e fields.
+      33  #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+      34  pub enum Rejection {
+      35 +    /// A deposit or withdrawal reused an id that was already t
+         +aken.                                                          
+      36      #[error("transaction id is already in use")]
+      37      DuplicateId,
+      38 +    /// The account was locked by an earlier chargeback.       
+      39      #[error("account is locked")]
+      40      AccountLocked,
+      41 +    /// A withdrawal asked for more than `available`.          
+      42      #[error("insufficient available funds")]
+      43      InsufficientFunds,
+      44 +    /// A dispute-family event referred to an id no entry has. 
+      45      #[error("referenced transaction does not exist")]
+      46      UnknownTx,
+      47 +    /// A dispute-family event referred to another client's ent
+         +ry.                                                            
+      48      #[error("referenced transaction belongs to client {owner}")
+          ]
+      44 -    ForeignTx { owner: ClientId },                             
+      49 +    ForeignTx {                                                
+      50 +        /// The client that owns the referenced entry.         
+      51 +        owner: ClientId,                                       
+      52 +    },                                                         
+      53 +    /// A dispute-family event referred to a withdrawal that wa
+         +s refused.                                                     
+      54      #[error("referenced transaction was rejected and cannot be 
+          disputed")]
+      55      RejectedTx,
+      56 +    /// A dispute on an entry that is disputed now, or was sett
+         +led before.                                                    
+      57      #[error("transaction is already disputed or was settled")]
+      58      AlreadyDisputed,
+      59 +    /// A resolve or chargeback on an entry with no open disput
+         +e.                                                             
+      60      #[error("transaction is not under dispute")]
+      61      NotDisputed,
+      62  }
+
+⏺ Update(src/processor.rs)
+  ⎿  Added 6 lines
+      78      }
+      79  }
+      80 
+      81 +/// Where an entry is in the dispute lifecycle. It only moves f
+         +orward:                                                        
+      82 +/// `Undisputed -> Disputed -> Resolved | Chargedback`.        
+      83  #[derive(PartialEq)]
+      84  enum DisputedState {
+      85 +    /// Applied, and open to a dispute.                        
+      86      Undisputed,
+      87 +    /// Under dispute: its amount sits in `held`.              
+      88      Disputed,
+      89 +    /// Dispute resolved. Final: can't be disputed again.      
+      90      Resolved,
+      91 +    /// Charged back. Final, and the account is locked.        
+      92      Chargedback,
+      93      /// A withdrawal refused for insufficient funds. It's kept 
+          only so its id
+      94      /// stays used up; it moved no money and can't be disputed.
+
+⏺ Update(src/processor.rs)
+  ⎿  Added 3 lines
+       95      Rejected,
+       96  }
+       97 
+       98 +/// A remembered entry, so later disputes can find its owner a
+          +nd amount.                                                    
+       99  struct EntryState {
+      100 +    /// The original deposit or withdrawal.                   
+      101      entry: Entry,
+      102 +    /// Its place in the dispute lifecycle.                   
+      103      disputed: DisputedState,
+      104  }
+      105 
+
+⏺ Update(src/processor.rs)
+  ⎿  Added 4 lines
+      109  /// own processor and a disjoint set of clients (see [`crate::
+           engine`]).
+      110  #[derive(Default)]
+      111  pub struct EventProcessor {
+      112 +    /// Every client this processor has seen, created on first
+          + contact.                                                     
+      113      accounts: HashMap<ClientId, Account>,
+      114 +    /// Every deposit and withdrawal by id, including refused 
+          +withdrawals                                                   
+      115 +    /// (so their ids stay used up). Grows with the input.    
+      116      entries: HashMap<TxId, EntryState>,
+      117  }
+      118 
+      119  impl EventProcessor {
+      120 +    /// An empty processor: no accounts, no entries.          
+      121      pub fn new() -> Self {
+      122          Default::default()
+      123      }
+
+⏺ Update(src/processor.rs)
+  ⎿  Added 6 lines
+      138          self.entries.len()
+      139      }
+      140 
+      141 +    /// Applies one event (see the module docs for the rules).
+      142 +    ///                                                       
+      143 +    /// On `Err`, no balance changes. The exceptions are bookk
+          +eeping: the                                                   
+      144 +    /// client's account is created if it's new (so it's still
+          + listed with                                                  
+      145 +    /// zero balances), and a withdrawal refused for insuffici
+          +ent funds is                                                  
+      146 +    /// remembered so its id stays used up.                   
+      147      pub fn process(&mut self, event: Event) -> Result<(), Reje
+           ction> {
+      148          match event {
+      149              Event::Entry(entry) => {
+⏺ Update(src/engine.rs)
+  ⎿  Added 2 lines
+      55      types::{ClientId, TxId},
+      56  };
+      57 
+      58 +/// Tuning for [`ShardedEngine`]. None of it changes the result
+         +s, only speed                                                  
+      59 +/// and latency.                                               
+      60  #[derive(Clone, Copy, Debug)]
+      61  pub struct EngineConfig {
+      62      /// Worker threads (at least one); clients are sharded acro
+          ss them.
+
+⏺ Update(src/engine.rs)
+  ⎿  Added 2 lines
+      81  /// catch up (backpressure, so a fast source can't fill memory)
+          .
+      82  const CHANNEL_CAPACITY: usize = 16;
+      83 
+      84 +/// The router's side of one worker.                           
+      85  struct Shard {
+      86 +    /// Bounded queue of batches to the worker.                
+      87      queue: mpsc::Sender<Vec<Event>>,
+      88      /// Events routed to this shard but not yet sent.
+      89      pending: Vec<Event>,
+
+⏺ Update(src/engine.rs)
+  ⎿  Added 2 lines
+      92  }
+      93 
+      94  impl Shard {
+      95 +    /// Sends the pending events as one batch, if there are any
+         +. Waits if                                                     
+      96 +    /// the worker's queue is full.                            
+      97      async fn flush(
+      98          &mut self,
+      99          batch_size: usize,
+
+⏺ Update(src/engine.rs)
+  ⎿  Added 9 lines
+      115      }
+      116  }
+      117 
+      118 +/// Routes events to per-client worker threads and collects th
+          +eir final                                                     
+      119 +/// state (see the module docs).                              
+      120 +///                                                           
+      121 +/// Lifecycle: [`new`](Self::new) spawns the workers, [`run`](
+          +Self::run)                                                    
+      122 +/// feeds them a source (it can be called more than once), and
+      123 +/// [`finish`](Self::finish) drains them and returns their pro
+          +cessors.                                                      
+      124  pub struct ShardedEngine {
+      125 +    /// One per worker; shard `i` gets the clients with `clien
+          +t % len == i`.                                                
+      126      shards: Vec<Shard>,
+      127 +    /// From [`EngineConfig::batch_size`], at least one.      
+      128      batch_size: usize,
+      129 +    /// From [`EngineConfig::flush_after`].                   
+      130      flush_after: Duration,
+      131      /// When the oldest event still sitting in a partial batch
+            arrived.
+      132      /// Cleared only when every batch is flushed, so after a f
+           ull batch
+
+⏺ Update(src/engine.rs)
+  ⎿  Added 3 lines
+      133      /// goes out it may be older than the oldest event left. T
+           hat can only
+      134      /// make a timed flush come early, never late.
+      135      oldest_pending: Option<Instant>,
+      136 +    /// Worker threads, in shard order; each returns its proce
+          +ssor when its                                                 
+      137 +    /// queue closes.                                         
+      138      workers: Vec<JoinHandle<EventProcessor>>,
+      139      /// Which client first used each entry id (see module docs
+           ).
+      140      owners: HashMap<TxId, ClientId>,
+      141 +    /// Counts batches sent, by trigger.                      
+      142      flushes: FlushMetrics,
+      143      /// Events processed by all workers; lets tests see batche
+           s arrive.
+      144      #[cfg(test)]
+
+⏺ Update(src/main.rs)
+  ⎿  Added 16 lines
+       1 +//! A toy payments engine: reads transactions, applies them to 
+         +client                                                         
+       2 +//! accounts, and writes every account's final state.          
+       3 +//!                                                            
+       4 +//! The pipeline is source → engine → export:                  
+       5 +//!                                                            
+       6 +//! - [`source`]: a [`TxSource`](source::TxSource) yields trans
+         +actions in                                                     
+       7 +//!   input order ([`CsvSource`] parses CSV on several threads)
+         +.                                                              
+       8 +//! - [`engine`]: [`ShardedEngine`] routes them by client to wo
+         +rker threads,                                                  
+       9 +//!   each running an [`EventProcessor`](processor::EventProces
+         +sor) that                                                      
+      10 +//!   applies the rules.                                       
+      11 +//! - [`export`]: an [`AccountExport`] writes the merged accoun
+         +ts                                                             
+      12 +//!   ([`CsvExport`] to stdout).                               
+      13 +//!                                                            
+      14 +//! `main` only parses the CLI and wires these together. See `R
+         +EADME.md` for                                                  
+      15 +//! the assumptions and design notes.                          
+      16 +                                                               
+      17  mod account;
+      18  mod engine;
+      19  mod event;
+
+⏺ Update(src/main.rs)
+  ⎿  Added 1 line
+      73      metrics_dump: bool,
+      74  }
+      75 
+      76 +/// Implementations of [`TxSource`](source::TxSource) selectabl
+         +e from the CLI.                                                
+      77  #[derive(Clone, Copy, ValueEnum)]
+      78  enum SourceKind {
+      79      /// CSV file with a `type, client, tx, amount` header.
+
+⏺ Update(src/main.rs)
+  ⎿  Added 1 line
+      80      Csv,
+      81  }
+      82 
+      83 +/// Implementations of [`AccountExport`] selectable from the CL
+         +I.                                                             
+      84  #[derive(Clone, Copy, ValueEnum)]
+      85  enum ExportKind {
+      86      /// CSV with a `client, available, held, total, locked` hea
+          der, on stdout.
+
+⏺ Update(src/source/csv.rs)
+  ⎿  Added 1 line
+      39  use super::TxSource;
+      40  use crate::transaction::{Tx, TxType};
+      41 
+      42 +/// Tuning for [`CsvSource`]. Output order doesn't depend on an
+         +y of it.                                                       
+      43  #[derive(Clone, Copy, Debug)]
+      44  pub struct CsvOptions {
+      45      /// Parser threads (at least one).
+
+⏺ Update(src/source/csv.rs)
+  ⎿  Added 6 lines
+      64  /// Positions of each field in a record, resolved from the head
+          er row so the
+      65  /// columns may come in any order.
+      66  struct Columns {
+      67 +    /// Index of the `type` column.                            
+      68      tx_type: usize,
+      69 +    /// Index of the `client` column.                          
+      70      client: usize,
+      71 +    /// Index of the `tx` column.                              
+      72      id: usize,
+      73 +    /// Index of the `amount` column.                          
+      74      amount: usize,
+      75  }
+      76 
+      77  impl Columns {
+      78 +    /// Finds each column by name (case-insensitive). Fails if 
+         +any is                                                         
+      79 +    /// missing.                                               
+      80      fn from_headers(headers: &StringRecord) -> anyhow::Result<S
+          elf> {
+      81          let find = |name: &str| headers.iter().position(|h| h.e
+          q_ignore_ascii_case(name));
+      82          let require = |name: &str| find(name).ok_or_else(|| any
+          how!("missing `{name}` column"));
+
+⏺ Update(src/source/csv.rs)
+  ⎿  Added 3 lines
+      88          })
+      89      }
+      90 
+      91 +    /// Parses one row. Fails on a missing or non-numeric field
+         +, a negative                                                   
+      92 +    /// amount, an unknown type, or a deposit/withdrawal withou
+         +t an amount.                                                   
+      93 +    /// An amount on a dispute-family row is ignored.          
+      94      fn parse(&self, record: &StringRecord) -> anyhow::Result<Tx
+          > {
+      95          let field = |idx: usize, name: &str| {
+      96              record
+
+⏺ Update(src/source/csv.rs)
+  ⎿  Added 1 line
+      141 
+      142  /// A chunk of input on its way from the reader to a parser.
+      143  struct Block {
+      144 +    /// Position in the input, from 0; the reorder step sorts 
+          +on it.                                                        
+      145      seq: u64,
+      146      /// Line number (1-based, header is line 1) of the block's
+            first line.
+      147      first_line: u64,
+
+⏺ Update(src/source/csv.rs)
+  ⎿  Added 3 lines
+      147      first_line: u64,
+      148      /// Raw bytes, or the read error that ended the input.
+      149      data: anyhow::Result<Vec<u8>>,
+      150 +    /// This block's in-flight slot; passed on to its [`Parsed
+          +`].                                                           
+      151      permit: OwnedSemaphorePermit,
+      152  }
+      153 
+      154  /// A block's transactions, on their way from a parser to [`Cs
+           vSource::next`].
+      155  struct Parsed {
+      156 +    /// The [`Block::seq`] it came from.                      
+      157      seq: u64,
+      158 +    /// One result per non-blank line, in order. Errors carry 
+          +the line number.                                              
+      159      txs: Vec<anyhow::Result<Tx>>,
+      160      /// Held until the block is handed out, to cap blocks in f
+           light.
+      161      permit: OwnedSemaphorePermit,
+
+⏺ Update(src/source/csv.rs)
+  ⎿  Added 2 lines
+      161      permit: OwnedSemaphorePermit,
+      162  }
+      163 
+      164 +/// Parses every line of `block` (runs on a parser thread). A 
+          +read error in                                                 
+      165 +/// the block becomes its only result.                        
+      166  fn parse_block(columns: &Columns, block: Block) -> Parsed {
+      167      let txs = match block.data {
+      168          Err(e) => vec![Err(e)],
+
+⏺ Update(src/source/csv.rs)
+  ⎿  Added 5 lines, removed 1 line
+      287  /// columns, in any order. Whitespace around fields is ignored
+           , and rows for
+      288  /// dispute/resolve/chargeback may omit the trailing amount.
+      289  pub struct CsvSource {
+      290 +    /// Parsed blocks from the parser threads, in completion o
+          +rder.                                                         
+      291      parsed: mpsc::UnboundedReceiver<Parsed>,
+      292      /// Parsed blocks that arrived before an earlier one, by s
+           equence number.
+      293      ready: BTreeMap<u64, Parsed>,
+      294 +    /// Sequence number of the next block to hand out.        
+      295      next_seq: u64,
+      294 -    /// The block being handed out, and its in-flight permit. 
+      296 +    /// The rest of the block being handed out.               
+      297      current: std::vec::IntoIter<anyhow::Result<Tx>>,
+      298 +    /// That block's in-flight permit, released when the next 
+          +block starts.                                                 
+      299      _current_permit: Option<OwnedSemaphorePermit>,
+      300  }
+      301 
+      302  impl CsvSource {
+      303 +    /// Opens the file at `path` and starts parsing it (see [`
+          +Self::new`]).                                                 
+      304      pub async fn from_path(path: impl AsRef<Path>, options: Cs
+           vOptions) -> anyhow::Result<Self> {
+      305          let path = path.as_ref();
+      306          let file = File::open(path)
+
+⏺ Update(src/export/csv.rs)
+  ⎿  Added 2 lines
+      20  /// [`BufWriter`](std::io::BufWriter) so it's a handful of sysc
+          alls rather
+      21  /// than one per row.
+      22  pub struct CsvExport<W> {
+      23 +    /// Where the CSV goes. Flushed at the end of each export. 
+      24      out: W,
+      25  }
+      26 
+      27  impl<W: Write> CsvExport<W> {
+      28 +    /// Writes to `out` as is (no buffering added).            
+      29      pub fn new(out: W) -> Self {
+      30          Self { out }
+      31      }
+
+⏺ Update(src/export/csv.rs)
+  ⎿  Added 5 lines, removed 2 lines
+      49  /// Decimal places in the output.
+      50  const DECIMALS: u32 = 4;
+      51 
+      52 +/// Rounds to [`DECIMALS`] places, half to even.               
+      53  fn round(value: Decimal) -> Decimal {
+      54      value.round_dp_with_strategy(DECIMALS, RoundingStrategy::Mi
+          dpointNearestEven)
+      55  }
+      56 
+      57 +/// Formats an amount for output: rounded, with trailing zeros 
+         +(and a bare                                                    
+      58 +/// trailing `.`) trimmed, so `1.5000` prints as `1.5` and `2.0
+         +000` as `2`.                                                   
+      59  fn amount(value: Decimal) -> String {
+      60      let rounded = round(value);
+      58 -    // Rounding has already happened, so the precision only pad
+         -s with zeros.                                                  
+      59 -    // I've added some trimming so the values are better for hu
+         -man readability                                                
+      61 +    // Rounding has already happened, so the precision only pad
+         +s with zeros,                                                  
+      62 +    // which are then trimmed for readability.                 
+      63      format!("{rounded:.prec$}", prec = DECIMALS as usize)
+      64          .trim_end_matches('0')
+      65          .trim_end_matches('.')
+
+⏺ Update(src/export/csv.rs)
+  ⎿  Added 1 line, removed 2 lines
+      66          .to_string()
+      67  }
+      68 
+      69 -/// Writes a header and one row per account.                   
+      69 +/// Writes a header and one row per account, then flushes.     
+      70  fn write_accounts(
+      71      mut out: impl Write,
+      72      accounts: impl IntoIterator<Item = Account>,
+      73  ) -> std::io::Result<()> {
+      74 -    let accounts: Vec<Account> = accounts.into_iter().collect()
+         -;                                                              
+      74      writeln!(out, "client,available,held,total,locked")?;
+      75      for a in accounts {
+      76          let available = round(a.available);
+
+⏺ Update(src/export/csv.rs)
+  ⎿  Added 1 line, removed 1 line
+      187 
+      188      /// End to end: the sample file through the engine and the
+            writer gives
+      189      /// the values in `samples/transactions.expected.csv`, eve
+           ry amount with
+      190 -    /// exactly four decimals. The sample includes amounts wit
+          -h more than                                                   
+      190 +    /// at most four decimals. The sample includes amounts wit
+          +h more than                                                   
+      191      /// four decimals, which only the output rounds.
+      192      #[tokio::test(flavor = "multi_thread")]
+      193      async fn sample_csv_output_matches_expected_file() {
+
+⏺ Update(src/export/mod.rs)
+  ⎿  Added 1 line
+      10 
+      11  pub use self::csv::CsvExport;
+      12 
+      13 +/// A destination for the final account states.                
+      14  pub trait AccountExport {
+      15      /// Exports the final state of every account, each client e
+          xactly once and
+      16      /// in no particular order (implementations sort if they ne
+          ed to).
+⏺ Update(src/source/mod.rs)
+  ⎿  Added 1 line
+      10 
+      11  pub use self::csv::{CsvOptions, CsvSource};
+      12 
+      13 +/// A stream of transactions, in the order they must be applied
+         +.                                                              
+      14  pub trait TxSource {
+      15      /// Returns the next transaction, or `None` once the source
+           is exhausted.
+      16      ///
+
+⏺ Now telemetry: metric-name constants, the sampler, tallies and handles.
+
+⏺ Bash(python3 - <<'EOF'
+      import re…)
+  ⎿    --> examples/gen_transactions.rs:23:8
+       --> examples/gen_transactions.rs:30:8
+  ⎿  Updated src/telemetry.rs +38 -5
+      37 
+      38  use crate::{event::EventKind, processor::EventProcessor, proces
+          sor::Rejection};
+      39 
+      40 +// Metric names. Their labels and meanings are registered in `d
+         +escribe`.                                                      
+      41 +                                                               
+      42 +/// Events seen, by family, kind and outcome.                  
+      43  pub const EVENTS: &str = "payment_engine_events_total";
+      44 +/// Rejected events, by kind, reason and stage.                
+      45  pub const REJECTIONS: &str = "payment_engine_rejections_total";
+      46 +/// Input records that couldn't be parsed.                     
+      47  pub const MALFORMED: &str = "payment_engine_malformed_records_t
+          otal";
+      48 +/// Events processed, by worker.                               
+      49  pub const WORKER_EVENTS: &str = "payment_engine_worker_events_t
+          otal";
+      50 +/// Batches queued for each worker.                            
+      51  pub const WORKER_QUEUE: &str = "payment_engine_worker_queue_bat
+          ches";
+      52 +/// Batches sent to workers, by [`Flush`] trigger.             
+      53  pub const BATCHES_SENT: &str = "payment_engine_batches_sent_tot
+          al";
+      54 +/// Accounts held, by worker.                                  
+      55  pub const ACCOUNTS: &str = "payment_engine_accounts";
+      56 +/// Entries kept for disputes, by worker.                      
+      57  pub const TRACKED_TXS: &str = "payment_engine_tracked_transacti
+          ons";
+      58 +/// Thread split, by stage.                                    
+      59  pub const THREADS_CONFIGURED: &str = "payment_engine_threads_co
+          nfigured";
+      60 +/// Cores busy on average since the previous sample.           
+      61  pub const CPU_UTILIZATION: &str = "process_cpu_utilization";
+      62 
+      63  /// How often process gauges (CPU, threads, memory) are sampled
+          .
+     ...
+      75 
+      76  /// The installed metrics recorder, and the process sampler fee
+          ding it.
+      77  pub struct Metrics {
+      78 +    /// Renders the recorder's current values.                 
+      79      handle: PrometheusHandle,
+      80 +    /// Shared with the periodic sampling task, so `render` can
+         + sample too.                                                   
+      81      sampler: Arc<Mutex<ProcessSampler>>,
+      82  }
+      83 
+     ...
+      133      }
+      134  }
+      135 
+      136 +/// Registers help text for every metric this crate emits.    
+     … +91 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Bash(python3 - <<'EOF'
+      p='examples/gen_transactions.rs'…)
+  ⎿      Checking payment-engine v0.1.0 (/[REDACTED]/payment-engine)
+         Finished `dev` profile [unoptimized] target(s) in 0.90s
+     … +9 lines (ctrl+o to expand)
+  ⎿  Updated examples/gen_transactions.rs +2
+      20  struct Rng(u64);
+      21 
+      22  impl Rng {
+      23 +    /// The next pseudo-random value.                          
+      24      fn next(&mut self) -> u64 {
+      25          self.0 ^= self.0 >> 12;
+      26          self.0 ^= self.0 << 25;
+     ...
+      28          self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+      29      }
+      30 
+      31 +    /// A value in `0..n` (slightly biased, which is fine for t
+         +est data).                                                     
+      32      fn below(&mut self, n: u64) -> u64 {
+      33          self.next() % n
+      34      }
+  ⎿  (timeout 10m)
+
+⏺ All green. Last item: two typos in the README.
+
+⏺ Bash(sed -i '' -e "s/resolve it's own disputes/resolve its own disputes/" -e
+      's/`available` go into negative/`available` goes negative/' README.md &&
+      git diff --stat)
+  ⎿   README.md                    |  4 ++--
+      examples/gen_transactions.rs |  2 ++
+      src/account.rs               | 24 ++++++++++++++++----
+     … +14 lines (ctrl+o to expand)
+  ⎿  Updated README.md +2 -2
+      88    spent. A chargeback can then leave the client in debt.
+      89  - **Only the client who owns a transaction can dispute, resolve
+           or charge
+      90    it back.** This is arguably not what we really want (or at le
+          ast it's weird that a client would
+      91 -  resolve it's own disputes), but since we only know of differe
+         -nt clients, I did                                              
+      91 +  resolve its own disputes), but since we only know of differen
+         +t clients, I did                                               
+      92    that for the sake of ownership. In real life, the resolution
+          would be made by the bank, probably;
+      93    not the client itself. Also, claims on unknown transactions a
+          re ignored.
+      94  - **The dispute lifecycle runs one way:** undisputed → disputed
+           → resolved or
+     ...
+      104    pins it so any change has to be deliberate. My interpretatio
+           n is "the client made a withdrawal
+      105    that's being disputed; since the money is already out (withd
+           rawn), we are still taking the same
+      106    amount from `available` as collateral until resolved. If the
+            client didn't have sufficient funds,
+      107 -  `available` go into negative (they owe the bank?)". Seems re
+          -asonable enough for the sake of this                          
+      107 +  `available` goes negative (they owe the bank?)". Seems reaso
+          +nable enough for the sake of this                             
+      108    project. Can be easily changed as well.
+      109  - **Zero-amount deposits are accepted.** No harm, no foul.
+      110 
+
+⏺ The sweep is finished and everything still passes: fmt, clippy with -D 
+  warnings, rustdoc with -D warnings, all 50 tests and scripts/e2e.sh (27
+  accounts match). Running clippy's missing-docs lint
+  (missing_docs_in_private_items) now reports nothing in src/. I haven't
+  committed, per your rules.
+
+  Docs added (about 260 lines across 14 files):
+  - Data model (types.rs, account.rs, transaction.rs, event.rs): module docs,
+    plus every type, variant and field. They spell out the invariants: held is
+    never negative, available can go negative, locked is never cleared, and the
+    id on a dispute-family event refers to an earlier transaction.
+  - processor.rs: a module doc with a table of how each event changes
+    available/held and what it requires. Also docs for each Rejection variant,
+    the dispute state machine, and process(), including that a rejected event
+    can still create an all-zero account or use up a withdrawal's id.
+  - main.rs: a crate-level overview of source → engine → export.
+  - Engine, CSV source, export, telemetry: struct fields, helpers and the
+    metric-name constants.
+
+  Small fixes:
+  - account.rs now uses ClientId instead of a bare u16.
+  - write_accounts no longer copies its input into a Vec before writing it.
+  - Tally/WorkerMetrics arrays are sized by EventKind::ALL.len() instead of a
+    hard-coded 5.
+  - Flush now notes that its declaration order must match the labels in
+    FlushMetrics.
+  - Stale test doc: it said "exactly four decimals", but trailing zeros are now
+    trimmed, so it now says "at most".
+  - README typos: "it's own" → "its own", "available go into negative" → "goes
+    negative".
+
+  Two problems I left alone, because fixing them would change behaviour:
+  1. An I/O error halfway through the input is treated like a bad row. If
+     reading fails partway, or a parser thread dies ("block N was lost"),
+     CsvSource yields Some(Err(_)). ShardedEngine::run logs that as "skipping
+     malformed record" and carries on, so the program exits 0 and prints
+     accounts built from only part of the file. A fix would be to give fatal
+     source errors their own type that run passes up. This is the one I'd fix.
+  2. Transaction type values are case-sensitive, but header names aren't.
+     Deposit is rejected as an unknown type, while a TYPE column is accepted.
+     The README doesn't promise either way. It's a one-line change if you want
+     them to match.
+
+  Want me to fix either one?
+
+✻ Cogitated for 2m 57s · done 12:15 PM
+
+❯ Good catch. Yes, fix both                                                     
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ I'm adding two error kinds to the source: Malformed for a single bad row,
+  which gets logged and skipped, and Fatal for lost input, which stops the run
+  with a non-zero exit and no accounts printed. · summary
+
+⏺ Update(src/source/mod.rs)
+  ⎿  Added 17 lines, removed 3 lines
+      10 
+      11  pub use self::csv::{CsvOptions, CsvSource};
+      12 
+      13 +/// Why a source couldn't produce a transaction.               
+      14 +#[derive(Debug, thiserror::Error)]                             
+      15 +pub enum SourceError {                                         
+      16 +    /// One record couldn't be parsed. Only that record is lost
+         +: the source                                                   
+      17 +    /// stays usable and the next call moves on to the followin
+         +g record.                                                      
+      18 +    #[error("{0:#}")]                                          
+      19 +    Malformed(anyhow::Error),                                  
+      20 +    /// The input itself failed (a read error, a lost block, ..
+         +.), so some                                                    
+      21 +    /// transactions are missing. Results built from the rest w
+         +ould be wrong,                                                 
+      22 +    /// so the run must stop. The source ends after yielding th
+         +is.                                                            
+      23 +    #[error("{0:#}")]                                          
+      24 +    Fatal(anyhow::Error),                                      
+      25 +}                                                              
+      26 +                                                               
+      27  /// A stream of transactions, in the order they must be applied
+          .
+      28  pub trait TxSource {
+      29      /// Returns the next transaction, or `None` once the source
+           is exhausted.
+      30      ///
+      17 -    /// A malformed record yields `Some(Err(_))`; the source st
+         -ays usable, so the                                             
+      18 -    /// caller decides whether to skip the bad record or abort.
+      19 -    async fn next(&mut self) -> Option<anyhow::Result<Tx>>;    
+      31 +    /// See [`SourceError`] for the two kinds of failure: a mal
+         +formed record                                                  
+      32 +    /// can be skipped, a fatal error can't.                   
+      33 +    async fn next(&mut self) -> Option<Result<Tx, SourceError>>
+         +;                                                              
+      34  }
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The "lost block" check only flags a lost block when a later block is waiting,
+  so a panic on the last block silently truncates the input. I'm catching parser
+  panics and reporting them as Fatal per block to cover every position. 
+  · summary
+
+⏺ Bash(python3 - <<'EOF'
+      p='src/source/csv.rs'…)
+  ⎿  94:    fn parse(&self, record: &StringRecord) -> anyhow::Result<Tx> {
+  ⎿  Updated src/source/csv.rs +76 -53
+      36      sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+      37  };
+      38 
+      39 -use super::TxSource;                                           
+      39 +use super::{SourceError, TxSource};                            
+      40  use crate::transaction::{Tx, TxType};
+      41 
+      42  /// Tuning for [`CsvSource`]. Output order doesn't depend on an
+          y of it.
+     ...
+      117          let client = client
+      118              .parse()
+      119              .with_context(|| format!("invalid client `{client}
+           `"))?;
+      120 +        // Case-insensitive, like the header names.           
+      121          let tx_type = match field(self.tx_type, "type")? {
+      121 -            "deposit" => TxType::Deposit { amount: amount()? }
+          -,                                                             
+      122 -            "withdrawal" => TxType::Withdrawal { amount: amoun
+          -t()? },                                                       
+      123 -            "dispute" => TxType::Dispute,                     
+      124 -            "resolve" => TxType::Resolve,                     
+      125 -            "chargeback" => TxType::Chargeback,               
+      122 +            t if t.eq_ignore_ascii_case("deposit") => TxType::
+          +Deposit { amount: amount()? },                                
+      123 +            t if t.eq_ignore_ascii_case("withdrawal") => TxTyp
+          +e::Withdrawal { amount: amount()? },                          
+      124 +            t if t.eq_ignore_ascii_case("dispute") => TxType::
+          +Dispute,                                                      
+      125 +            t if t.eq_ignore_ascii_case("resolve") => TxType::
+          +Resolve,                                                      
+      126 +            t if t.eq_ignore_ascii_case("chargeback") => TxTyp
+          +e::Chargeback,                                                
+      127              other => bail!("unknown transaction type `{other}`
+           "),
+      128          };
+      129          Ok(Tx::new(id, client, tx_type))
+     ...
+      156  struct Parsed {
+      157      /// The [`Block::seq`] it came from.
+      158      seq: u64,
+      158 -    /// One result per non-blank line, in order. Errors carry 
+          -the line number.                                              
+      159 -    txs: Vec<anyhow::Result<Tx>>,                             
+      159 +    /// One result per non-blank line, in order. Malformed rec
+          +ords carry                                                    
+      160 +    /// their line number. A read error or a parser panic is a
+          + single                                                       
+      161 +    /// [`SourceError::Fatal`] instead.                       
+      162 +    txs: Vec<Result<Tx, SourceError>>,                        
+      163      /// Held until the block is handed out, to cap blocks in f
+           light.
+      164      permit: OwnedSemaphorePermit,
+      165  }
+      166 
+      167  /// Parses every line of `block` (runs on a parser thread). A 
+           read error in
+     … +150 lines (ctrl+o to expand)
+  ⎿  Found 4 new diagnostic issues in 3 files (ctrl+o to expand)
+
+⏺ Now the engine: skip Malformed, stop on Fatal, and update its test source.
+
+⏺ Bash(python3 - <<'EOF'
+      p='src/engine.rs'…)
+  ⎿  504:    struct ChannelSource(mpsc::UnboundedReceiver<Result<Tx, Source
+     Error>>);
+     506:    impl TxSource for ChannelSource {
+     … +5 lines (ctrl+o to expand)
+  ⎿  Updated src/engine.rs +13 -9
+      50  use crate::{
+      51      event::Event,
+      52      processor::{EventProcessor, Rejection},
+      53 -    source::TxSource,                                          
+      53 +    source::{SourceError, TxSource},                           
+      54      telemetry::{self, Flush, FlushMetrics, Stage, Tally, Worker
+          Metrics},
+      55      types::{ClientId, TxId},
+      56  };
+     ...
+      221          }
+      222      }
+      223 
+      224 -    /// Feeds every transaction from `source` to the workers. 
+          -A bad record or                                               
+      225 -    /// a rejected transaction doesn't stop the run: it's logg
+          -ed as a warning                                               
+      226 -    /// (on stderr; stdout is reserved for the accounts output
+          -). Fails only if                                              
+      227 -    /// a worker stops.                                       
+      224 +    /// Feeds every transaction from `source` to the workers. 
+          +A malformed                                                   
+      225 +    /// record or a rejected transaction doesn't stop the run:
+          + it's logged as                                               
+      226 +    /// a warning (on stderr; stdout is reserved for the accou
+          +nts output).                                                  
+      227 +    ///                                                       
+      228 +    /// Fails if the source reports a [`SourceError::Fatal`] (
+          +the input is                                                  
+      229 +    /// incomplete, so no result built from it can be trusted)
+          + or a worker                                                  
+      230 +    /// stops.                                                
+      231      pub async fn run(&mut self, mut source: impl TxSource) ->
+           anyhow::Result<()> {
+      232          loop {
+      233              let Some(tx) = self.next_or_flush(pin!(source.next
+           ())).await? else {
+     ...
+      235              };
+      236              let event = match tx {
+      237                  Ok(tx) => Event::from(tx),
+      235 -                Err(e) => {                                   
+      238 +                Err(SourceError::Malformed(e)) => {           
+      239                      telemetry::record_malformed();
+      240                      warn!(reason = format!("{e:#}"), "skipping
+            malformed record");
+      241                      continue;
+      242                  }
+      243 +                Err(SourceError::Fatal(e)) => return Err(e.con
+          +text("input failed")),                                        
+      244              };
+      245              match self.route(&event) {
+      246                  Ok(shard) => self.push(shard, event).await?,
+     ...
+      501      }
+      502 
+     … +12 lines (ctrl+o to expand)
+
+⏺ Bash(python3 - <<'EOF'
+      p='src/engine.rs'…)
+  ⎿  Updated src/engine.rs +44 -4
+      528          });
+      529 
+      530          for id in 0..3 {
+      531 -            feed.send(Tx::new(                                
+      531 +            feed.send(Ok(Tx::new(                             
+      532                  id,
+      533                  id as ClientId,
+      534                  TxType::Deposit {
+      535                      amount: Decimal::ONE,
+      536                  },
+      537 -            ))                                                
+      537 +            )))                                               
+      538              .unwrap();
+      539          }
+      540          let deadline = std::time::Instant::now() + Duration::f
+           rom_secs(5);
+     ...
+      547          }
+      548 
+      549          // The source is still open; more events still go thro
+           ugh.
+      550 -        feed.send(Tx::new(                                    
+      550 +        feed.send(Ok(Tx::new(                                 
+      551              3,
+      552              0,
+      553              TxType::Deposit {
+      554                  amount: Decimal::ONE,
+      555              },
+      556 -        ))                                                    
+      556 +        )))                                                   
+      557          .unwrap();
+      558          drop(feed);
+      559          let b = balances(&running.await.unwrap().finish().awai
+           t.unwrap());
+      560          assert_eq!(b[&0], (Decimal::TWO, Decimal::ZERO, false)
+           );
+      561          assert_eq!(b[&2], (Decimal::ONE, Decimal::ZERO, false)
+           );
+      562      }
+      563 +                                                              
+      564 +    fn deposit(id: TxId, client: ClientId) -> Result<Tx, Sourc
+          +eError> {                                                     
+      565 +        Ok(Tx::new(                                           
+      566 +            id,                                               
+      567 +            client,                                           
+      568 +            TxType::Deposit {                                 
+      569 +                amount: Decimal::ONE,                         
+     … +34 lines (ctrl+o to expand)
+
+⏺ Builds. Now source tests: a read error partway through, and mixed-case types.
+
+⏺ Bash(python3 - <<'EOF'
+      p='src/source/csv.rs'…)
+  ⎿  error[E0277]: `transaction::Tx` doesn't implement `std::fmt::Debug`
+         --> src/source/csv.rs:624:39
+          |
+     … +19 lines (ctrl+o to expand)
+  ⎿  Updated src/source/csv.rs +60
+      579              }
+      580          }
+      581      }
+      582 +                                                              
+      583 +    #[tokio::test]                                            
+      584 +    async fn transaction_types_are_case_insensitive() {       
+      585 +        let input = "type,client,tx,amount\n\                 
+      586 +                     Deposit,1,1,2\n\                         
+      587 +                     WITHDRAWAL,1,2,1\n\                      
+      588 +                     DisPute,1,1,\n";                         
+      589 +        let txs: Vec<Tx> = collect(input, CsvOptions::default(
+          +))                                                            
+      590 +            .await                                            
+      591 +            .into_iter()                                      
+      592 +            .map(Result::unwrap)                              
+      593 +            .collect();                                       
+      594 +        assert!(matches!(txs[0].tx_type(), TxType::Deposit { .
+          +. }));                                                        
+      595 +        assert!(matches!(txs[1].tx_type(), TxType::Withdrawal 
+          +{ .. }));                                                     
+      596 +        assert!(matches!(txs[2].tx_type(), TxType::Dispute)); 
+      597 +    }                                                         
+      598 +                                                              
+      599 +    /// Input that fails to read, as a disk or network error w
+          +ould.                                                         
+      600 +    struct Broken;                                            
+      601 +                                                              
+      602 +    impl AsyncRead for Broken {                               
+      603 +        fn poll_read(                                         
+      604 +            self: std::pin::Pin<&mut Self>,                   
+      605 +            _: &mut std::task::Context<'_>,                   
+      606 +            _: &mut tokio::io::ReadBuf<'_>,                   
+      607 +        ) -> std::task::Poll<std::io::Result<()>> {           
+      608 +            std::task::Poll::Ready(Err(std::io::Error::other("
+          +disk on fire")))                                              
+      609 +        }                                                     
+      610 +    }                                                         
+      611 +                                                              
+      612 +    /// A read error partway through is fatal, not a malformed
+          + record, and                                                  
+      613 +    /// ends the source. Rows read before it still come out fi
+          +rst.                                                          
+      614 +    #[tokio::test]                                            
+      615 +    async fn read_errors_are_fatal_and_end_the_source() {     
+      616 +        let input = "type,client,tx,amount\ndeposit,1,1,1\n"  
+      617 +            .as_bytes()                                       
+      618 +            .chain(Broken);                                   
+     … +24 lines (ctrl+o to expand)
+
+⏺ Tx has no Debug. Deriving it (and on TxType) is harmless and matches Event.
+
+⏺ Bash(sed -i '' -e 's|^pub enum TxType {|#[derive(Debug)]\npub enum TxType {|'
+      -e 's|^pub struct Tx {|#[derive(Debug)]\npub struct Tx {|'
+      src/transaction.rs && cargo…)
+  ⎿  test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtere
+     d out; finished in 0.93s
+     0
+     e2e: PASS (27 accounts match)
+  ⎿  Updated src/transaction.rs +2
+       9 
+      10  /// The different types of transaction. Only deposits and withd
+          rawals carry
+      11  /// an amount; the dispute family refers to an earlier transact
+          ion's.
+      12 +#[derive(Debug)]                                               
+      13  pub enum TxType {
+      14      /// Credits the client's account.
+      15      Deposit {
+     ...
+      30  }
+      31 
+      32  /// One input transaction.
+      33 +#[derive(Debug)]                                               
+      34  pub struct Tx {
+      35      /// Transaction id. For a deposit or withdrawal it's the tr
+          ansaction's
+      36      /// own id; for the dispute family, the id of the transacti
+          on referred to.
+  ⎿  (timeout 10m)
+
+⏺ Everything passes: 55 tests (5 new), clippy, rustdoc and e2e. Last step is
+  updating the README: the Input rules, the extension-point signature, and the
+  test count.
+
+  Searched for 1 pattern, ran 1 shell command (ctrl+o to expand)
+
+⏺ Bash(python3 - <<'EOF'
+      p='README.md'…)
+  ⎿   README.md                    |  27 ++++--
+      examples/gen_transactions.rs |   2 +
+      src/account.rs               |  24 ++++-
+     … +13 lines (ctrl+o to expand)
+  ⎿  Updated README.md +16 -7
+      58  - **The header decides column order.** Columns are matched by n
+          ame
+      59    (`type`, `client`, `tx`, `amount`, case-insensitive), so they
+           can come in any
+      60    order. If one is missing, the run fails at startup.
+      61 +- **Transaction types are case-insensitive too.** `deposit`, `D
+         +eposit` and                                                    
+      62 +  `DEPOSIT` are all the same type.                             
+      63  - **Whitespace around fields is ignored.** Dispute, resolve and
+           chargeback rows
+      64    may leave out the trailing `amount`.
+      65  - **Malformed rows are skipped, not fatal.** This covers an unk
+          nown type, a
+      66    non-numeric field, a negative amount, or a deposit or withdra
+          wal with no
+      67    amount. Each one is logged with its line number and the run c
+          ontinues.
+      68 +- **A failure reading the input is fatal.** If the input can't 
+         +be read                                                        
+      69 +  partway through (an I/O error, or a parser that crashed), tra
+         +nsactions are                                                  
+      70 +  missing, so any balances would be wrong. The run stops with a
+         + non-zero exit                                                 
+      71 +  and prints no accounts, rather than reporting results from pa
+         +rt of the input.                                               
+      72  - **No quoted fields that contain newlines.** The parallel pars
+          er cuts the
+      73    input at any `\n`. This format never needs quoting.
+      74 
+     ...
+      178  A buffered CSV writer on stdout. It handles rounding and forma
+           tting.
+      179 
+      180  ### Extension points
+      175 -`TxSource` (`next() -> Option<Result<Tx>>`) and `AccountExport
+          -`                                                             
+      176 -(`export(Vec<Account>)`) are async traits. Adding a TCP stream
+          -, a queue, or a                                               
+      181 +`TxSource` (`next() -> Option<Result<Tx, SourceError>>`) and `
+          +AccountExport`                                                
+      182 +(`export(Vec<Account>)`) are async traits. A source reports tw
+          +o kinds of                                                    
+      183 +error: `Malformed` (one record lost; the engine logs it and mo
+          +ves on) and                                                   
+      184 +`Fatal` (the input itself failed; the engine stops). Adding a 
+          +TCP stream, a queue, or a                                     
+      185  database sink means implementing one trait and adding a CLI va
+           riant. The
+      186  engine doesn't change.
+      187 
+     ...
+      222  ## Testing
+      223 
+      224  ```sh
+      217 -cargo test              # unit, property and integration tests
+          - (50 tests)                                                   
+      225 +cargo test              # unit, property and integration tests
+          + (55 tests)                                                   
+      226  scripts/e2e.sh          # real binary vs samples/transactions.
+           expected.csv
+      227  scripts/bench.sh        # throughput sweep over worker/parser
+           splits
+      228  ```
+     ...
+      247    (1–5) and batch size (1–19), sharded results equal a single
+           sequential
+      248    processor's. The sample file gives the same result at every
+           worker count and
+      249    batch size. Cross-client id reuse is rejected by the router.
+            Partial batches
+     … +13 lines (ctrl+o to expand)
+
+⏺ Both are fixed. All 55 tests pass (5 of them new), and clippy, rustdoc and
+  scripts/e2e.sh are clean. Nothing is committed yet.
+
+  1. Errors reading the input now stop the run
+  - TxSource::next now returns one of two errors (src/source/mod.rs):
+    - Malformed: one bad row. It's logged and skipped, as before.
+    - Fatal: the input itself failed. ShardedEngine::run returns an error, so
+      the binary exits non-zero and prints no accounts. Before, it would print
+      balances built from part of the file.
+  - A read error partway through the file is now Fatal. Bad rows are still
+    Malformed.
+  - I also closed a related gap. The old "block N was lost" check only noticed a
+    lost block if a later block was already waiting. So if a parser panicked on
+    the last block, the end of the input was silently dropped. Parsers now
+    catch the panic and report that block as Fatal in its place in the input, so
+    a loss is caught wherever it happens. The old check is still there as a
+    fallback that should never fire.
+  - New tests:
+    - In the CSV source: a reader that fails partway gives the rows before the
+      failure, then one Fatal, then ends; a bad row comes out as Malformed.
+    - In the engine: a malformed record is skipped; a fatal error stops the run.
+  - The Fatal path is only tested at unit level. Running the real binary with a
+    read failure partway through a file is hard to set up, so I didn't.
+
+  2. Transaction types are case-insensitive
+  Deposit, DEPOSIT and deposit are now the same type, matching how header names
+  are handled. There's a test with mixed-case rows.
+
+  Other changes: Tx and TxType now derive Debug, which the new tests needed. The
+  README is updated in four places: the Input rules (both new behaviours), the
+  TxSource signature under Extension points, the "What is covered" lists, and
+  the test count (55).
+
+✻ Baked for 1m 42s · done 12:18 PM

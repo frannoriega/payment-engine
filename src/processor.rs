@@ -1,3 +1,23 @@
+//! The transaction rules: how each event changes one client's account.
+//!
+//! [`EventProcessor`] is plain sequential state with no I/O and no
+//! concurrency, so every rule can be unit-tested and checked against a
+//! reference model in isolation. [`crate::engine`] runs one per shard.
+//!
+//! Effects on the account (`amount` is the referenced entry's):
+//!
+//! | Event      | `available` | `held`    | Requires                          |
+//! |------------|-------------|-----------|-----------------------------------|
+//! | deposit    | `+ amount`  |           | new id                            |
+//! | withdrawal | `- amount`  |           | new id, `amount <= available`     |
+//! | dispute    | `- amount`  | `+ amount`| entry undisputed                  |
+//! | resolve    | `+ amount`  | `- amount`| entry disputed                    |
+//! | chargeback |             | `- amount`| entry disputed; locks the account |
+//!
+//! Every event also requires an unlocked account, and a dispute-family event
+//! must come from the client that owns the entry. Anything that fails a
+//! check is rejected with a [`Rejection`] and changes nothing.
+
 use std::collections::{HashMap, hash_map::Entry as Slot};
 
 use crate::{
@@ -12,20 +32,31 @@ use crate::{
 /// rejection already has the event, so it logs them as separate fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Rejection {
+    /// A deposit or withdrawal reused an id that was already taken.
     #[error("transaction id is already in use")]
     DuplicateId,
+    /// The account was locked by an earlier chargeback.
     #[error("account is locked")]
     AccountLocked,
+    /// A withdrawal asked for more than `available`.
     #[error("insufficient available funds")]
     InsufficientFunds,
+    /// A dispute-family event referred to an id no entry has.
     #[error("referenced transaction does not exist")]
     UnknownTx,
+    /// A dispute-family event referred to another client's entry.
     #[error("referenced transaction belongs to client {owner}")]
-    ForeignTx { owner: ClientId },
+    ForeignTx {
+        /// The client that owns the referenced entry.
+        owner: ClientId,
+    },
+    /// A dispute-family event referred to a withdrawal that was refused.
     #[error("referenced transaction was rejected and cannot be disputed")]
     RejectedTx,
+    /// A dispute on an entry that is disputed now, or was settled before.
     #[error("transaction is already disputed or was settled")]
     AlreadyDisputed,
+    /// A resolve or chargeback on an entry with no open dispute.
     #[error("transaction is not under dispute")]
     NotDisputed,
 }
@@ -47,19 +78,28 @@ impl Rejection {
     }
 }
 
+/// Where an entry is in the dispute lifecycle. It only moves forward:
+/// `Undisputed -> Disputed -> Resolved | Chargedback`.
 #[derive(PartialEq)]
 enum DisputedState {
+    /// Applied, and open to a dispute.
     Undisputed,
+    /// Under dispute: its amount sits in `held`.
     Disputed,
+    /// Dispute resolved. Final: can't be disputed again.
     Resolved,
+    /// Charged back. Final, and the account is locked.
     Chargedback,
     /// A withdrawal refused for insufficient funds. It's kept only so its id
     /// stays used up; it moved no money and can't be disputed.
     Rejected,
 }
 
+/// A remembered entry, so later disputes can find its owner and amount.
 struct EntryState {
+    /// The original deposit or withdrawal.
     entry: Entry,
+    /// Its place in the dispute lifecycle.
     disputed: DisputedState,
 }
 
@@ -69,11 +109,15 @@ struct EntryState {
 /// own processor and a disjoint set of clients (see [`crate::engine`]).
 #[derive(Default)]
 pub struct EventProcessor {
+    /// Every client this processor has seen, created on first contact.
     accounts: HashMap<ClientId, Account>,
+    /// Every deposit and withdrawal by id, including refused withdrawals
+    /// (so their ids stay used up). Grows with the input.
     entries: HashMap<TxId, EntryState>,
 }
 
 impl EventProcessor {
+    /// An empty processor: no accounts, no entries.
     pub fn new() -> Self {
         Default::default()
     }
@@ -94,6 +138,12 @@ impl EventProcessor {
         self.entries.len()
     }
 
+    /// Applies one event (see the module docs for the rules).
+    ///
+    /// On `Err`, no balance changes. The exceptions are bookkeeping: the
+    /// client's account is created if it's new (so it's still listed with
+    /// zero balances), and a withdrawal refused for insufficient funds is
+    /// remembered so its id stays used up.
     pub fn process(&mut self, event: Event) -> Result<(), Rejection> {
         match event {
             Event::Entry(entry) => {

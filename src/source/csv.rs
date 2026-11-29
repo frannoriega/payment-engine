@@ -36,9 +36,10 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
 };
 
-use super::TxSource;
+use super::{SourceError, TxSource};
 use crate::transaction::{Tx, TxType};
 
+/// Tuning for [`CsvSource`]. Output order doesn't depend on any of it.
 #[derive(Clone, Copy, Debug)]
 pub struct CsvOptions {
     /// Parser threads (at least one).
@@ -63,13 +64,19 @@ const IN_FLIGHT_PER_PARSER: usize = 4;
 /// Positions of each field in a record, resolved from the header row so the
 /// columns may come in any order.
 struct Columns {
+    /// Index of the `type` column.
     tx_type: usize,
+    /// Index of the `client` column.
     client: usize,
+    /// Index of the `tx` column.
     id: usize,
+    /// Index of the `amount` column.
     amount: usize,
 }
 
 impl Columns {
+    /// Finds each column by name (case-insensitive). Fails if any is
+    /// missing.
     fn from_headers(headers: &StringRecord) -> anyhow::Result<Self> {
         let find = |name: &str| headers.iter().position(|h| h.eq_ignore_ascii_case(name));
         let require = |name: &str| find(name).ok_or_else(|| anyhow!("missing `{name}` column"));
@@ -81,6 +88,9 @@ impl Columns {
         })
     }
 
+    /// Parses one row. Fails on a missing or non-numeric field, a negative
+    /// amount, an unknown type, or a deposit/withdrawal without an amount.
+    /// An amount on a dispute-family row is ignored.
     fn parse(&self, record: &StringRecord) -> anyhow::Result<Tx> {
         let field = |idx: usize, name: &str| {
             record
@@ -107,12 +117,13 @@ impl Columns {
         let client = client
             .parse()
             .with_context(|| format!("invalid client `{client}`"))?;
+        // Case-insensitive, like the header names.
         let tx_type = match field(self.tx_type, "type")? {
-            "deposit" => TxType::Deposit { amount: amount()? },
-            "withdrawal" => TxType::Withdrawal { amount: amount()? },
-            "dispute" => TxType::Dispute,
-            "resolve" => TxType::Resolve,
-            "chargeback" => TxType::Chargeback,
+            t if t.eq_ignore_ascii_case("deposit") => TxType::Deposit { amount: amount()? },
+            t if t.eq_ignore_ascii_case("withdrawal") => TxType::Withdrawal { amount: amount()? },
+            t if t.eq_ignore_ascii_case("dispute") => TxType::Dispute,
+            t if t.eq_ignore_ascii_case("resolve") => TxType::Resolve,
+            t if t.eq_ignore_ascii_case("chargeback") => TxType::Chargeback,
             other => bail!("unknown transaction type `{other}`"),
         };
         Ok(Tx::new(id, client, tx_type))
@@ -131,61 +142,88 @@ fn csv_reader(data: &[u8]) -> csv::Reader<&[u8]> {
 
 /// A chunk of input on its way from the reader to a parser.
 struct Block {
+    /// Position in the input, from 0; the reorder step sorts on it.
     seq: u64,
     /// Line number (1-based, header is line 1) of the block's first line.
     first_line: u64,
     /// Raw bytes, or the read error that ended the input.
     data: anyhow::Result<Vec<u8>>,
+    /// This block's in-flight slot; passed on to its [`Parsed`].
     permit: OwnedSemaphorePermit,
 }
 
 /// A block's transactions, on their way from a parser to [`CsvSource::next`].
 struct Parsed {
+    /// The [`Block::seq`] it came from.
     seq: u64,
-    txs: Vec<anyhow::Result<Tx>>,
+    /// One result per non-blank line, in order. Malformed records carry
+    /// their line number. A read error or a parser panic is a single
+    /// [`SourceError::Fatal`] instead.
+    txs: Vec<Result<Tx, SourceError>>,
     /// Held until the block is handed out, to cap blocks in flight.
     permit: OwnedSemaphorePermit,
 }
 
+/// Parses every line of `block` (runs on a parser thread). A read error in
+/// the block, or a panic while parsing it, becomes its only result, as a
+/// [`SourceError::Fatal`]: either way, the block's transactions are lost.
 fn parse_block(columns: &Columns, block: Block) -> Parsed {
-    let txs = match block.data {
-        Err(e) => vec![Err(e)],
-        Ok(data) => {
-            let mut reader = csv_reader(&data);
-            let mut record = StringRecord::new();
-            let mut txs = Vec::new();
-            loop {
-                let tx = match reader.read_record(&mut record) {
-                    Ok(false) => break,
-                    Ok(true) => columns.parse(&record),
-                    Err(e) => Err(e.into()),
-                };
-                // The csv crate reports where it *started looking* for the
-                // record, before skipping blank lines, so its line and byte
-                // can point at a blank line before the record. Skip those
-                // (a record never starts with a newline), then count
-                // newlines. Only bad records pay for this.
-                txs.push(tx.with_context(|| {
-                    let mut offset = record
-                        .position()
-                        .map_or(0, |p| p.byte() as usize)
-                        .min(data.len());
-                    while matches!(data.get(offset), Some(b'\n' | b'\r')) {
-                        offset += 1;
-                    }
-                    let line = block.first_line
-                        + data[..offset].iter().filter(|&&b| b == b'\n').count() as u64;
-                    format!("line {line}")
-                }));
-            }
-            txs
-        }
+    let Block {
+        seq,
+        first_line,
+        data,
+        permit,
+    } = block;
+    let txs = match data {
+        Err(e) => vec![Err(SourceError::Fatal(e))],
+        // Catching the panic keeps the thread alive and, more importantly,
+        // still sends this block, so the reorder step reports it at its place
+        // in the input instead of waiting for a block that never comes.
+        Ok(data) => std::panic::catch_unwind(|| parse_records(columns, first_line, &data))
+            .unwrap_or_else(|_| {
+                vec![Err(SourceError::Fatal(anyhow!(
+                    "failed to parse block {seq}: parser panicked"
+                )))]
+            }),
     };
-    Parsed {
-        seq: block.seq,
-        txs,
-        permit: block.permit,
+    Parsed { seq, txs, permit }
+}
+
+/// Parses the records in `data`, whose first line is line `first_line` of
+/// the input. Each bad record becomes a [`SourceError::Malformed`] naming
+/// its line.
+fn parse_records(columns: &Columns, first_line: u64, data: &[u8]) -> Vec<Result<Tx, SourceError>> {
+    let mut reader = csv_reader(data);
+    let mut record = StringRecord::new();
+    let mut txs = Vec::new();
+    loop {
+        let tx = match reader.read_record(&mut record) {
+            Ok(false) => break,
+            Ok(true) => columns.parse(&record),
+            Err(e) => Err(e.into()),
+        };
+        // The csv crate reports where it *started looking* for the record,
+        // before skipping blank lines, so its line and byte can point at a
+        // blank line before the record. Skip those (a record never starts
+        // with a newline), then count newlines. Only bad records pay for
+        // this.
+        txs.push(
+            tx.with_context(|| {
+                let mut offset = record
+                    .position()
+                    .map_or(0, |p| p.byte() as usize)
+                    .min(data.len());
+                while matches!(data.get(offset), Some(b'\n' | b'\r')) {
+                    offset += 1;
+                }
+                let line =
+                    first_line + data[..offset].iter().filter(|&&b| b == b'\n').count() as u64;
+                format!("line {line}")
+            })
+            .map_err(SourceError::Malformed),
+        );
     }
+    txs
 }
 
 /// Where a block of target size `min_len` should end: just after the first
@@ -271,16 +309,20 @@ async fn read_blocks(
 /// columns, in any order. Whitespace around fields is ignored, and rows for
 /// dispute/resolve/chargeback may omit the trailing amount.
 pub struct CsvSource {
+    /// Parsed blocks from the parser threads, in completion order.
     parsed: mpsc::UnboundedReceiver<Parsed>,
     /// Parsed blocks that arrived before an earlier one, by sequence number.
     ready: BTreeMap<u64, Parsed>,
+    /// Sequence number of the next block to hand out.
     next_seq: u64,
-    /// The block being handed out, and its in-flight permit.
-    current: std::vec::IntoIter<anyhow::Result<Tx>>,
+    /// The rest of the block being handed out.
+    current: std::vec::IntoIter<Result<Tx, SourceError>>,
+    /// That block's in-flight permit, released when the next block starts.
     _current_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl CsvSource {
+    /// Opens the file at `path` and starts parsing it (see [`Self::new`]).
     pub async fn from_path(path: impl AsRef<Path>, options: CsvOptions) -> anyhow::Result<Self> {
         let path = path.as_ref();
         let file = File::open(path)
@@ -350,7 +392,7 @@ impl CsvSource {
 impl TxSource for CsvSource {
     /// Cancel-safe: all progress lives in `self`, and the only await is a
     /// channel receive.
-    async fn next(&mut self) -> Option<anyhow::Result<Tx>> {
+    async fn next(&mut self) -> Option<Result<Tx, SourceError>> {
         loop {
             if let Some(tx) = self.current.next() {
                 return Some(tx);
@@ -368,14 +410,15 @@ impl TxSource for CsvSource {
                     self.ready.insert(block.seq, block);
                 }
                 // Everything sent has arrived. Blocks still waiting mean an
-                // earlier one never came back (a parser thread died):
-                // report it instead of silently truncating the input.
+                // earlier one never came back. Parsers catch their panics,
+                // so this shouldn't happen, but if it does, fail rather than
+                // silently truncate the input.
                 None if !self.ready.is_empty() => {
                     self.ready.clear();
-                    return Some(Err(anyhow!(
+                    return Some(Err(SourceError::Fatal(anyhow!(
                         "block {} was lost: a parser thread failed",
                         self.next_seq
-                    )));
+                    ))));
                 }
                 None => return None,
             }
@@ -395,7 +438,7 @@ mod tests {
         }
     }
 
-    async fn collect(input: &'static str, options: CsvOptions) -> Vec<anyhow::Result<Tx>> {
+    async fn collect(input: &'static str, options: CsvOptions) -> Vec<Result<Tx, SourceError>> {
         let mut source = CsvSource::new(input.as_bytes(), options).await.unwrap();
         let mut out = Vec::new();
         while let Some(tx) = source.next().await {
@@ -511,7 +554,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn output_order_is_independent_of_parsers_and_block_size() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/transactions.csv");
-        let summary = |txs: Vec<anyhow::Result<Tx>>| -> Vec<(u32, u16, Option<Decimal>)> {
+        let summary = |txs: Vec<Result<Tx, SourceError>>| -> Vec<(u32, u16, Option<Decimal>)> {
             txs.into_iter()
                 .map(|t| t.unwrap())
                 .map(|t| (t.id(), t.client(), amount(&t)))
@@ -535,5 +578,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn transaction_types_are_case_insensitive() {
+        let input = "type,client,tx,amount\n\
+                     Deposit,1,1,2\n\
+                     WITHDRAWAL,1,2,1\n\
+                     DisPute,1,1,\n";
+        let txs: Vec<Tx> = collect(input, CsvOptions::default())
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert!(matches!(txs[0].tx_type(), TxType::Deposit { .. }));
+        assert!(matches!(txs[1].tx_type(), TxType::Withdrawal { .. }));
+        assert!(matches!(txs[2].tx_type(), TxType::Dispute));
+    }
+
+    /// Input that fails to read, as a disk or network error would.
+    struct Broken;
+
+    impl AsyncRead for Broken {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("disk on fire")))
+        }
+    }
+
+    /// A read error partway through is fatal, not a malformed record, and
+    /// ends the source. Rows read before it still come out first.
+    #[tokio::test]
+    async fn read_errors_are_fatal_and_end_the_source() {
+        let input = "type,client,tx,amount\ndeposit,1,1,1\n"
+            .as_bytes()
+            .chain(Broken);
+        let mut source = CsvSource::new(input, opts(2, 1)).await.unwrap();
+        let mut results = Vec::new();
+        while let Some(tx) = source.next().await {
+            results.push(tx);
+        }
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(results[0].is_ok());
+        let Err(SourceError::Fatal(e)) = &results[1] else {
+            panic!("expected a fatal error, got {:?}", results[1]);
+        };
+        assert!(format!("{e:#}").contains("disk on fire"), "{e:#}");
+    }
+
+    /// Malformed rows are reported as such, not as fatal.
+    #[tokio::test]
+    async fn bad_rows_are_malformed_not_fatal() {
+        let results = collect(
+            "type,client,tx,amount\nteleport,1,1,1\n",
+            CsvOptions::default(),
+        )
+        .await;
+        assert!(matches!(results[..], [Err(SourceError::Malformed(_))]));
     }
 }
