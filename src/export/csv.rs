@@ -57,13 +57,9 @@ fn round(value: Decimal) -> Decimal {
 /// Formats an amount for output: rounded, with trailing zeros (and a bare
 /// trailing `.`) trimmed, so `1.5000` prints as `1.5` and `2.0000` as `2`.
 fn amount(value: Decimal) -> String {
-    let rounded = round(value);
-    // Rounding has already happened, so the precision only pads with zeros,
-    // which are then trimmed for readability.
-    format!("{rounded:.prec$}", prec = DECIMALS as usize)
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_string()
+    // `normalize` strips trailing zeros and turns `-0` into `0`. Not
+    // `format!("{:.4}")`: rust_decimal panics padding a 29-digit value.
+    round(value).normalize().to_string()
 }
 
 /// Writes a header and one row per account, then flushes.
@@ -76,7 +72,9 @@ fn write_accounts(
         let available = round(a.available);
         let held = round(a.held);
         // Sum of two 4dp values is exact at 4dp: no further rounding, no drift.
-        let total = available + held;
+        // The processor keeps `available + held` within `Decimal::MAX`;
+        // saturating just makes sure the writer can never panic.
+        let total = available.saturating_add(held);
         writeln!(
             out,
             "{},{},{},{},{}",
@@ -134,6 +132,18 @@ mod tests {
         assert_eq!(amount(d("1.00025")), "1.0002");
         assert_eq!(amount(d("-1.00015")), "-1.0002");
         assert_eq!(amount(d("-1.00025")), "-1.0002");
+    }
+
+    #[test]
+    fn extreme_amounts_print_without_panicking() {
+        let max = Decimal::MAX.to_string();
+        assert_eq!(amount(Decimal::MAX), max);
+        assert_eq!(amount(Decimal::MIN), format!("-{max}"));
+        let out = render(vec![account(1, &max, "0", false)]);
+        assert_eq!(
+            out.lines().nth(1),
+            Some(format!("1,{max},0,{max},false").as_str())
+        );
     }
 
     #[test]

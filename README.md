@@ -81,6 +81,14 @@ Log verbosity comes from `RUST_LOG` (default `warn`), for example
   `total` is `available + held`, added up from the rounded parts.
 - Trailing zeros are trimmed in the output (`1.5`, not `1.5000`). The value
   is the same and easier to read.
+- **Overflow is a rejection, not a crash.** `Decimal` tops out around
+  7.9e28 and its `+`/`-` panic past that, which would kill a worker and lose
+  every client's output. Balance updates use checked arithmetic, and an event
+  that would overflow is rejected (`overflow`) and changes nothing. A deposit
+  is also rejected if it would push `available + held` past the maximum, so
+  `total` can always be printed. Like a refused withdrawal, an overflowing
+  deposit still uses up its id. Amounts above the maximum in the input are
+  already skipped as malformed by the parser.
 
 ### Transaction rules
 - **A rejected transaction changes nothing.**
@@ -234,7 +242,8 @@ scripts/bench.sh        # throughput sweep over worker/parser splits
   withdrawal reusing a deposit id), rejected withdrawals using up their id,
   double disputes, claims on resolved or charged-back transactions, every kind
   of activity on locked accounts, foreign-client claims, overdrafts, held
-  funds, negative `available`, and exact 4-decimal arithmetic.
+  funds, negative `available`, exact 4-decimal arithmetic, and overflow
+  (deposits, totals and disputes past `Decimal::MAX` are rejected, not panics).
 - **Processor properties** (proptest, 512 cases each, with small id and client
   pools so collisions are common):
   - It accepts and rejects exactly what a deliberately plain reference model

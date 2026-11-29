@@ -476,6 +476,33 @@ mod tests {
         assert!(!b.contains_key(&2));
     }
 
+    /// Regression: an overflowing deposit used to panic its worker, which
+    /// failed the whole run and lost every client's output. Now it's one
+    /// rejected event, and every shard still finishes.
+    #[tokio::test]
+    async fn overflowing_deposit_does_not_take_down_the_run() {
+        let mut engine = ShardedEngine::new(config(2, 1));
+        let dep = |client, id, amount| {
+            Event::Entry(Entry {
+                id,
+                client,
+                amount,
+                entry_type: EntryType::Deposit,
+            })
+        };
+        for e in [
+            dep(1, 1, Decimal::MAX),
+            dep(2, 2, Decimal::ONE),
+            dep(1, 3, Decimal::ONE),
+            dep(2, 4, Decimal::ONE),
+        ] {
+            engine.dispatch(e).await.unwrap();
+        }
+        let b = balances(&engine.finish().await.unwrap());
+        assert_eq!(b[&1], (Decimal::MAX, Decimal::ZERO, false));
+        assert_eq!(b[&2], (Decimal::TWO, Decimal::ZERO, false));
+    }
+
     /// The sample file gives the same balances at every worker count and
     /// batch size.
     #[tokio::test(flavor = "multi_thread")]

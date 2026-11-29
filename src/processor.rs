@@ -17,6 +17,16 @@
 //! Every event also requires an unlocked account, and a dispute-family event
 //! must come from the client that owns the entry. Anything that fails a
 //! check is rejected with a [`Rejection`] and changes nothing.
+//!
+//! Balances are `rust_decimal::Decimal`, whose `+` and `-` panic past
+//! about ±7.9e28. Every update goes through `checked_add`/`checked_sub`
+//! and is committed only once all of them succeed, so an event that would
+//! overflow is rejected with [`Rejection::Overflow`] instead of panicking
+//! the worker (and losing every other client's output with it).
+//!
+//! A deposit is also rejected if it would push `available + held` past
+//! `Decimal::MAX`. Deposits are the only events that raise that sum, so
+//! the exported `total` always fits.
 
 use std::collections::{HashMap, hash_map::Entry as Slot};
 
@@ -59,6 +69,9 @@ pub enum Rejection {
     /// A resolve or chargeback on an entry with no open dispute.
     #[error("transaction is not under dispute")]
     NotDisputed,
+    /// Applying the event would push a balance past what `Decimal` can hold.
+    #[error("balance would overflow")]
+    Overflow,
 }
 
 impl Rejection {
@@ -74,13 +87,14 @@ impl Rejection {
             Rejection::RejectedTx => "rejected_tx",
             Rejection::AlreadyDisputed => "already_disputed",
             Rejection::NotDisputed => "not_disputed",
+            Rejection::Overflow => "overflow",
         }
     }
 }
 
 /// Where an entry is in the dispute lifecycle. It only moves forward:
 /// `Undisputed -> Disputed -> Resolved | Chargedback`.
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum DisputedState {
     /// Applied, and open to a dispute.
     Undisputed,
@@ -143,7 +157,8 @@ impl EventProcessor {
     /// On `Err`, no balance changes. The exceptions are bookkeeping: the
     /// client's account is created if it's new (so it's still listed with
     /// zero balances), and a withdrawal refused for insufficient funds is
-    /// remembered so its id stays used up.
+    /// remembered so its id stays used up, and so is a deposit refused
+    /// because it would overflow `available`.
     pub fn process(&mut self, event: Event) -> Result<(), Rejection> {
         match event {
             Event::Entry(entry) => {
@@ -159,20 +174,30 @@ impl EventProcessor {
                 if account.locked {
                     return Err(Rejection::AccountLocked);
                 }
-                match entry.entry_type {
-                    EntryType::Deposit => account.available += entry.amount,
-                    EntryType::Withdrawal => {
-                        if entry.amount > account.available {
-                            // Record it anyway so its id is used up.
-                            slot.insert(EntryState {
-                                entry,
-                                disputed: DisputedState::Rejected,
-                            });
-                            return Err(Rejection::InsufficientFunds);
-                        }
-                        account.available -= entry.amount
+                let available = match entry.entry_type {
+                    // `total` must fit too, so the export can print it.
+                    EntryType::Deposit => (account.available + account.held)
+                        .checked_add(entry.amount)
+                        .and_then(|_| account.available.checked_add(entry.amount))
+                        .ok_or(Rejection::Overflow),
+                    EntryType::Withdrawal if entry.amount > account.available => {
+                        Err(Rejection::InsufficientFunds)
                     }
-                }
+                    // Can't overflow: 0 <= amount <= available.
+                    EntryType::Withdrawal => Ok(account.available - entry.amount),
+                };
+                let available = match available {
+                    Ok(available) => available,
+                    Err(rejection) => {
+                        // Record it anyway so its id is used up.
+                        slot.insert(EntryState {
+                            entry,
+                            disputed: DisputedState::Rejected,
+                        });
+                        return Err(rejection);
+                    }
+                };
+                account.available = available;
                 slot.insert(EntryState {
                     entry,
                     disputed: DisputedState::Undisputed,
@@ -199,32 +224,47 @@ impl EventProcessor {
                     return Err(Rejection::AccountLocked);
                 }
                 let amount = entry_state.entry.amount;
-                let disputed = &entry_state.disputed;
-                match dispute.dispute_type {
+                let (available, held) = (account.available, account.held);
+                let overflow = || Rejection::Overflow;
+                // Work out the new state and balances first; commit only if
+                // every step succeeded, so a rejection changes nothing.
+                let (next, available, held) = match dispute.dispute_type {
                     DisputeType::Dispute => {
-                        if !matches!(disputed, DisputedState::Undisputed) {
+                        if entry_state.disputed != DisputedState::Undisputed {
                             return Err(Rejection::AlreadyDisputed);
                         }
-                        entry_state.disputed = DisputedState::Disputed;
-                        account.available -= amount;
-                        account.held += amount;
+                        (
+                            DisputedState::Disputed,
+                            available.checked_sub(amount).ok_or_else(overflow)?,
+                            held.checked_add(amount).ok_or_else(overflow)?,
+                        )
                     }
                     DisputeType::Resolve => {
-                        if !matches!(disputed, DisputedState::Disputed) {
+                        if entry_state.disputed != DisputedState::Disputed {
                             return Err(Rejection::NotDisputed);
                         }
-                        entry_state.disputed = DisputedState::Resolved;
-                        account.available += amount;
-                        account.held -= amount;
+                        (
+                            DisputedState::Resolved,
+                            available.checked_add(amount).ok_or_else(overflow)?,
+                            held.checked_sub(amount).ok_or_else(overflow)?,
+                        )
                     }
                     DisputeType::Chargeback => {
-                        if !matches!(disputed, DisputedState::Disputed) {
+                        if entry_state.disputed != DisputedState::Disputed {
                             return Err(Rejection::NotDisputed);
                         }
-                        entry_state.disputed = DisputedState::Chargedback;
-                        account.held -= amount;
-                        account.locked = true
+                        (
+                            DisputedState::Chargedback,
+                            available,
+                            held.checked_sub(amount).ok_or_else(overflow)?,
+                        )
                     }
+                };
+                entry_state.disputed = next;
+                account.available = available;
+                account.held = held;
+                if next == DisputedState::Chargedback {
+                    account.locked = true;
                 }
             }
         }
@@ -260,7 +300,7 @@ mod tests {
     use rust_decimal::Decimal;
     use test_strategy::{Arbitrary, proptest};
 
-    use super::EventProcessor;
+    use super::{EventProcessor, Rejection};
     use crate::{
         event::Event,
         types::{ClientId, Dispute, DisputeType, Entry, EntryType, TxId},
@@ -675,6 +715,80 @@ mod tests {
         let mut p = EventProcessor::new();
         accept_all(&mut p, [dep(1, 1, "0")]);
         assert_eq!(balance(&p, 1), Balance::default());
+    }
+
+    // ---------------------------------------------------------------------------
+    // Overflow: `Decimal` arithmetic panics past ~7.9e28, so every balance
+    // update is checked and an overflowing event is rejected, changing nothing.
+    // ---------------------------------------------------------------------------
+
+    /// `Decimal::MAX` as an input string, as the parser would produce it.
+    const MAX: &str = "79228162514264337593543950335";
+
+    fn rejects_with(p: &mut EventProcessor, e: Event, expected: Rejection) {
+        assert_eq!(p.process(e), Err(expected));
+    }
+
+    #[test]
+    fn deposit_that_would_overflow_available_is_rejected() {
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, MAX), dep(2, 2, "5")]);
+        rejects_with(&mut p, dep(1, 3, "1"), Rejection::Overflow);
+        assert_eq!(balance(&p, 1), bal(MAX, "0", false));
+        // Other clients are unaffected and keep working.
+        accept_all(&mut p, [dep(2, 4, "1")]);
+        assert_eq!(balance(&p, 2), bal("6", "0", false));
+    }
+
+    #[test]
+    fn overflowing_deposit_uses_up_its_id_and_cannot_be_disputed() {
+        // Same treatment as a withdrawal refused for insufficient funds.
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, MAX)]);
+        rejects_with(&mut p, dep(1, 2, "1"), Rejection::Overflow);
+        rejects_with(&mut p, dep(1, 2, "1"), Rejection::DuplicateId);
+        rejects_with(&mut p, dispute(1, 2), Rejection::RejectedTx);
+        assert_eq!(balance(&p, 1), bal(MAX, "0", false));
+    }
+
+    #[test]
+    fn withdrawal_down_from_max_is_fine() {
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, MAX), wd(1, 2, MAX)]);
+        assert_eq!(balance(&p, 1), bal("0", "0", false));
+    }
+
+    #[test]
+    fn dispute_that_would_overflow_held_is_rejected() {
+        // No single balance is ever past MAX until the second dispute, which
+        // would need held = 2 * MAX.
+        let mut p = EventProcessor::new();
+        accept_all(
+            &mut p,
+            [dep(1, 1, MAX), wd(1, 2, MAX), dep(1, 3, MAX), dispute(1, 1)],
+        );
+        assert_eq!(balance(&p, 1), bal("0", MAX, false));
+        rejects_with(&mut p, dispute(1, 3), Rejection::Overflow);
+        assert_eq!(balance(&p, 1), bal("0", MAX, false));
+        // The entry was left undisputed: it can't be resolved...
+        rejects_with(&mut p, resolve(1, 3), Rejection::NotDisputed);
+        // ...and once room is made, the same dispute goes through.
+        accept_all(&mut p, [resolve(1, 1), wd(1, 4, MAX), dispute(1, 3)]);
+        assert_eq!(balance(&p, 1), bal(&format!("-{MAX}"), MAX, false));
+    }
+
+    #[test]
+    fn deposit_that_would_overflow_total_is_rejected() {
+        // `available` alone would fit (0 + 1), but `total` would be MAX + 1,
+        // which the export couldn't print.
+        let mut p = EventProcessor::new();
+        accept_all(&mut p, [dep(1, 1, MAX), dispute(1, 1)]);
+        assert_eq!(balance(&p, 1), bal("0", MAX, false));
+        rejects_with(&mut p, dep(1, 2, "1"), Rejection::Overflow);
+        assert_eq!(balance(&p, 1), bal("0", MAX, false));
+        // Which also keeps a later resolve from overflowing `available`.
+        accept_all(&mut p, [resolve(1, 1)]);
+        assert_eq!(balance(&p, 1), bal(MAX, "0", false));
     }
 
     // ---------------------------------------------------------------------------
